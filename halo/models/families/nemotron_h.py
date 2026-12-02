@@ -70,11 +70,12 @@ def _resolve_row_layout(seq_idx: torch.Tensor) -> _RowLayout:
 _row_layout = TensorMemo(_resolve_row_layout)
 
 
-def _intra_kernel_fits(x: torch.Tensor) -> bool:
-    """The intra-chunk kernel (:mod:`halo.kernels.ssd_intra`) on CUDA, for chunks of whole 32-row blocks and a
-    power-of-two head_dim; the einsum chain otherwise."""
+def _intra_kernel_fits(x: torch.Tensor, heads_per_group: int) -> bool:
+    """The intra-chunk kernel (:mod:`halo.kernels.ssd_intra`) on CUDA, for chunks of whole 32-row blocks, a
+    power-of-two head_dim and heads per group; the einsum chain otherwise."""
     chunk, head_dim = x.shape[2], x.shape[4]
-    return x.is_cuda and chunk % 32 == 0 and head_dim & (head_dim - 1) == 0
+    powers_of_two = head_dim & (head_dim - 1) == 0 and heads_per_group & (heads_per_group - 1) == 0
+    return x.is_cuda and chunk % 32 == 0 and powers_of_two
 
 
 def _grouped_chunk_scan(hidden_states, dt, A, B, C, chunk_size, D, dt_bias, initial_states, dt_softplus, dt_limit):
@@ -99,7 +100,7 @@ def _grouped_chunk_scan(hidden_states, dt, A, B, C, chunk_size, D, dt_bias, init
         for tensor in (hidden_states * dt[..., None], A.to(hidden_states.dtype) * dt, B.float(), C.float())
     )
     chunks = x.shape[1]
-    y_diag = ssd_intra(x, A, B, C) if _intra_kernel_fits(x) else None
+    y_diag = ssd_intra(x, A, B, C) if _intra_kernel_fits(x, heads_per_group) else None
     A = A.permute(0, 3, 1, 2)
     A_cumsum = torch.cumsum(A, dim=-1)
 
