@@ -82,15 +82,18 @@ Every grad norm was finite. The folded save of a 20-step LoRA run equals a fold 
 
 `apply_nemotron_h_patches` (`halo/models/families/nemotron_h.py`) replaces upstream's module-level scan and leaves the mixer's forward in place:
 
-- **Per-group scan.** A group's heads share B and C, which upstream copies per head. The output matches upstream's to 1e-7. On one layer and one GPU at 8,192 tokens it takes 31.8 ms against 34.7 ms and 5.23 GiB of scan memory against 8.29 GiB, by arithmetic about 1.05× faster over a step. Autocast is off inside it, as it would run this fp32 body in bf16.
+- **Per-group scan.** A group's heads share B and C, which upstream copies per head. Autocast is off inside it, as it would run this fp32 body in bf16.
+- **Scan kernels.** On CUDA the scan runs on Triton kernels, forward and backward (`halo/kernels/ssd_intra.py`, `ssd_inter.py`). Inside a chunk the decay and the causal mask stay in registers, and the state passes from one chunk to the next in one pass, where the einsum chain writes a [chunk, chunk] tile per head to memory and builds a [chunks, chunks] product. Every product stays in fp32 without TF32, the cumulative decay is taken in fp64 and no kernel uses atomics. The output sits at about 2e-7 from an fp64 reference and the einsums at 1.2e-6, on the kernel bench at 8,192 tokens. A shape the kernels refuse (the guards beside the scan) runs the einsum chain. A Mamba layer's forward and backward takes 14.2 ms against 27.4 ms on the einsum chain, at 8,192 tokens and Lightning's shape on one H200, within 0.05 ms over three rounds in one container.
+- **Gated norm.** The mixer's gated RMS norm runs one Triton pass forward and one backward (`halo/kernels/gated_group_norm.py`), where the eager form runs eight elementwise ops and a reduction, and runs them again under recompute.
+- **Warm-up.** `warm_nemotron_h_kernels` compiles the scan and norm kernels at load, on two chunks of zeros per mixer shape, over a whole row and over documents. The kernels take their row and chunk counts with `do_not_specialize`, so no step compiles one. With the specialization back, that layer runs at most 0.03 ms faster, under the 0.06 ms between rounds.
 - **Documents.** A row holding several documents scans each from a zero state, with its chunks counted from its first token. Every document of the batch goes through one scan: each starts at a chunk boundary, padded to the next, and no state crosses from one document to the next.
-- **No fused kernel.** The patch pins `mamba2_split_conv1d_scan_combined` off, so a later `mamba-ssm` install cannot read `in_proj` and `out_proj` past their adapters or refuse `seq_idx`.
+- **No `mamba-ssm` scan.** The patch pins `mamba2_split_conv1d_scan_combined` off, so a later `mamba-ssm` install cannot read `in_proj` and `out_proj` past their adapters or refuse `seq_idx`.
 - **Time-step limit.** The mixer takes the config's `time_step_limit`: Super VL declares (0, inf), and Lightning declares none, so the class default (0, inf) applies. Both engines run their prefill at (0, inf) without reading the field. Upstream clamps at `time_step_min` 0.001 instead. In four of Super VL's Mamba layers on 8,192 tokens, 11–20% of the time steps sit below that floor, and the two clamps move a layer's output by 0.6–5.7% rel L2. Scoring the same weights on real text, one run per length, upstream's floor reads 0.05–0.09 nats higher on Super VL from 8k to 50k tokens and 0.11 higher on Lightning at 8k.
 - **Radio's `lambda1`.** It stays a buffer at 1.0: the release stores none and neither engine reads one, so a trained value would serve as 1.0.
 
 The conv runs `causal_conv1d`, which takes `seq_idx` on CUDA. Under reentrant checkpointing at `conv_dim` 10240 it ran without a fault, at +37% on a Mamba layer.
 
-**Throughput.** The scan is the bottleneck. At `ep8` on 8× B300, the tower's forward and backward alone, with no optimizer or FSDP2 reduce, stay flat with length:
+**Throughput.** On the einsum scan the Mamba layers are the bottleneck. At `ep8` on 8× B300, the tower's forward and backward alone, with no optimizer or FSDP2 reduce, stay flat with length:
 
 | Tokens per rank | Experts | tok/s per rank | Step |
 |---:|---|---:|---:|
@@ -101,7 +104,7 @@ The conv runs `causal_conv1d`, which takes `seq_idx` on CUDA. Under reentrant ch
 
 ![A forward and backward at EP8 and 8,192 tokens per rank, split by block kind: Super VL takes 2.54 s at 3,226 tok/s per rank, 64.8% Mamba and 32.6% MoE; Lightning takes 0.766 s at 10,694 tok/s per rank, 58.0% Mamba and 36.2% MoE; attention and the head take the rest](../assets/benchmarks/nemotron_block_time.png)
 
-At 8,192 the Mamba layers take 64.8% of that step, MoE 32.6%, attention 1.6% and the head 1.0%. The scan runs in fp32, and a full-precision fp32 GEMM runs at about 69 TFLOP/s against about 1,400 TFLOP/s sustained in bf16 (measured on one B300, [GPU Training Theory, The arithmetic rate](../reference/gpu-training-theory.md#the-arithmetic-rate)). No native scan kernel ships. TF32 would take the step to 1.13× of upstream's body at 3e-4 output error per layer, and stays off. MFU costs a Mamba layer by its parameters (`6N`), with no term for the scan, so a low MFU here means the scan. A whole training step adds the optimizer and the reduce: [Memory](#memory) gives those rates.
+At 8,192 the Mamba layers take 64.8% of that step, MoE 32.6%, attention 1.6% and the head 1.0%. The scan runs in fp32, and a full-precision fp32 GEMM runs at about 69 TFLOP/s against about 1,400 TFLOP/s sustained in bf16 (measured on one B300, [GPU Training Theory, The arithmetic rate](../reference/gpu-training-theory.md#the-arithmetic-rate)). The Triton scan has not been measured on B300. MFU costs a Mamba layer by its parameters (`6N`), with no term for the scan, so a low MFU here means the scan. A whole training step adds the optimizer and the reduce: [Memory](#memory) gives those rates.
 
 ## EP layer
 
@@ -147,7 +150,7 @@ On disk the text-only export takes 241 GB, the composite one 244 GB, the reattac
 
 ## Rows
 
-- **Packing and padding-free:** the collators emit `seq_idx` and `cu_seq_lens`, and each document computes what it computes alone. Measured on one Mamba layer at 8,192 tokens, 16 × 512 documents cost 1.2× one document's scan and 64 × 128 cost 1.9×.
+- **Packing and padding-free:** the collators emit `seq_idx` and `cu_seq_lens`, and each document computes what it computes alone. Measured on one Mamba layer at Lightning's shape and 8,192 tokens on one H200, 16 × 512 and 64 × 128 documents each cost 1.09× one document's layer.
 - **Padded rows:** the text path pads right. An image batch keeps the processor's left padding, and the scan reads the attention mask, so each row scores as it does alone.
 - **Tree packing:** refused, as it admits only the families verified on it.
 
