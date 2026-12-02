@@ -41,7 +41,8 @@ def _state_fwd(
     tl.store(s_ptr + (bc * H + h) * (P * N) + rp[:, None] * N + rn[None, :], acc)
 
 
-@triton.jit
+# The chunk count takes no specialization, so a step of another length compiles no new variant.
+@triton.jit(do_not_specialize=["chunks"])
 def _pass_fwd(
     s_ptr, acum_ptr, owner_ptr, hin_ptr, chunks,
     L: tl.constexpr, H: tl.constexpr, PN: tl.constexpr, BLK: tl.constexpr, OWNED: tl.constexpr,
@@ -61,7 +62,7 @@ def _pass_fwd(
     tl.store(hin_ptr + ((b * (chunks + 1) + chunks) * H + h) * PN + r, state)
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["chunks"])
 def _out_fwd(
     c_ptr, acum_ptr, hin_ptr, y_ptr, chunks,
     L: tl.constexpr, H: tl.constexpr, G: tl.constexpr, P: tl.constexpr, N: tl.constexpr, BL: tl.constexpr,
@@ -106,7 +107,7 @@ def _out_bwd_dh(
     tl.store(dh_ptr + (bc * H + h) * (P * N) + rp[:, None] * N + rn[None, :], acc)
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["chunks"])
 def _out_bwd_dc(
     dy_ptr, c_ptr, acum_ptr, hin_ptr, dc_ptr, dacum_ptr, chunks,
     L: tl.constexpr, H: tl.constexpr, G: tl.constexpr, P: tl.constexpr, N: tl.constexpr, BL: tl.constexpr,
@@ -132,7 +133,7 @@ def _out_bwd_dc(
     tl.store(dc_ptr + ((bc * L + rl[:, None]) * G + g) * N + rn[None, :], dc)
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["chunks"])
 def _pass_bwd(
     dh_ptr, acum_ptr, owner_ptr, hin_ptr, ds_ptr, dlast_ptr, chunks,
     L: tl.constexpr, H: tl.constexpr, PN: tl.constexpr, BLK: tl.constexpr, OWNED: tl.constexpr,

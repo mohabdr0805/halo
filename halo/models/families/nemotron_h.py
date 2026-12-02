@@ -21,6 +21,7 @@ from halo.kernels.ssd_inter import ssd_inter
 from halo.kernels.ssd_intra import ssd_intra
 from halo.models.attention.tensor_memo import TensorMemo
 from halo.models.gradient_checkpointing import patch_layer_forward
+from halo.models.kernel_warmups import register_kernel_warmup
 from halo.models.row_documents import row_documents
 from halo.models.upstream.conversion_overrides import NEMOTRON_H_COMPOSITE_CLASS
 from halo.models.upstream.upstream_guard import verify_upstream_parameters
@@ -265,6 +266,62 @@ def _patch_gated_norm() -> None:
     patch_layer_forward(norm_cls, forward)
 
 
+def _mixer_layouts(model: nn.Module) -> set[tuple]:
+    """What decides the kernels a CUDA Mamba mixer of ``model`` compiles: its device, the gate's dtype (its conv's,
+    which never takes an adapter), the norm weight's dtype, and its shape."""
+    return {
+        (
+            mixer.conv1d.weight.device,
+            mixer.conv1d.weight.dtype,
+            mixer.norm.weight.dtype,
+            mixer.num_heads,
+            mixer.head_dim,
+            mixer.n_groups,
+            mixer.ssm_state_size,
+            mixer.chunk_size,
+            mixer.norm.group_size,
+            mixer.norm.variance_epsilon,
+        )
+        for mixer in model.modules()
+        if isinstance(mixer, nemotron_modeling.NemotronHMamba2Mixer) and mixer.conv1d.weight.device.type == "cuda"
+    }
+
+
+def _warm_mixer_kernels(
+    device, gate_dtype, norm_dtype, heads, head_dim, groups, state, chunk, norm_group, eps
+) -> None:
+    # Two chunks of zeros, forward and backward: the intra-chunk kernels, the inter-chunk ones on a whole row and on
+    # two documents, and the gated norm on the fp32 scan output. Zeros draw nothing from the RNG.
+    def leaf(*shape, dtype=torch.float32):
+        return torch.zeros(*shape, device=device, dtype=dtype, requires_grad=True)
+
+    x, a = leaf(1, 2, chunk, heads, head_dim), leaf(1, 2, chunk, heads)
+    B, C = leaf(1, 2, chunk, groups, state), leaf(1, 2, chunk, groups, state)
+    outputs = []
+    if _intra_kernel_fits(x, heads // groups):
+        outputs.append(ssd_intra(x, a, B, C))
+        if _inter_kernel_fits(x, state):
+            owner = torch.arange(2, device=device)
+            outputs += [ssd_inter(x, a, B, C, chunk_owner)[0] for chunk_owner in (None, owner)]
+    if gate_dtype in (torch.float32, torch.bfloat16, torch.float16):
+        features = heads * head_dim
+        scan_output, gate = leaf(2 * chunk, features), leaf(2 * chunk, features, dtype=gate_dtype)
+        outputs.append(gated_group_rms_norm(scan_output, gate, leaf(features, dtype=norm_dtype), norm_group, eps))
+    if outputs:
+        torch.autograd.backward([output.float().sum() for output in outputs])
+    torch.cuda.synchronize(device)
+
+
+def warm_nemotron_h_kernels(model: nn.Module) -> None:
+    """Compile the scan and gated norm kernels each CUDA Mamba mixer of ``model`` runs, on a whole row and on
+    documents, so no step compiles one. Rank-local, no collective."""
+    if not torch.cuda.is_available():
+        return
+    with torch.autocast("cuda", enabled=False):
+        for layout in sorted(_mixer_layouts(model), key=str):
+            _warm_mixer_kernels(*layout)
+
+
 def _require_peft_mamba_target_check():
     check = getattr(peft_tuners_utils, "_check_lora_target_modules_mamba", None)
     if check is None:
@@ -365,6 +422,7 @@ def apply_nemotron_h_patches() -> None:
     _patch_gated_norm()
     _patch_radio_layer_scale()
     _patch_peft_mamba_target_check(peft_mamba_check)
+    register_kernel_warmup(warm_nemotron_h_kernels)
     if is_global_main_process():
         logger.info(
             "Patched Nemotron-H's Mamba scan per group and document, its time-step limit, its gated norm onto a "

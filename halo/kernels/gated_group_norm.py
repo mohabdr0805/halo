@@ -24,7 +24,8 @@ def _tile(row0, gi, rows, features, group, R: tl.constexpr, BLOCK: tl.constexpr)
     return r, r.to(tl.int64)[:, None] * features + (gi * group + c)[None, :], mask
 
 
-@triton.jit
+# The row count takes no specialization, so a step of another length compiles no new variant.
+@triton.jit(do_not_specialize=["rows"])
 def _fwd_kernel(
     x_ptr, gate_ptr, w_ptr, out_ptr, rstd_ptr, rows, features, group, eps,
     ROWS: tl.constexpr, R: tl.constexpr, BLOCK: tl.constexpr, ROUND_X: tl.constexpr,
@@ -46,7 +47,7 @@ def _fwd_kernel(
         tl.store(out_ptr + offs, (w * n).to(out_ptr.dtype.element_ty), mask=mask)
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["rows"])
 def _bwd_kernel(
     dy_ptr, x_ptr, gate_ptr, w_ptr, rstd_ptr, dx_ptr, dgate_ptr, dw_ptr, rows, features, group,
     ROWS: tl.constexpr, R: tl.constexpr, BLOCK: tl.constexpr, ROUND_X: tl.constexpr,
