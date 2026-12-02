@@ -1,9 +1,7 @@
 """Triton kernels for the intra-chunk part of the Mamba-2 chunked scan (SSD), forward and backward:
 ``y[l] = sum_{s <= l} G[l, s] exp(A_cum[l] - A_cum[s]) x[s]`` per chunk and head, ``G = C B^T`` per group, without
-writing the ``[chunk, chunk]`` decay and score tiles of every head to memory. ``G`` stays a cuBLAS product, so its
-gradient reaches ``B`` and ``C`` through autograd. fp32 products and sums; the cumulative decay is taken in fp64, so a
-segment ``A_cum[l] - A_cum[s]`` is exact to fp32 however long the prefix. Each program owns its outputs: no atomic,
-and a run is repeatable."""
+writing the ``[chunk, chunk]`` decay and score tiles of every head to memory. fp32 products and sums, and each
+program owns its outputs: no atomic, and a run is repeatable."""
 
 from __future__ import annotations
 
@@ -158,6 +156,8 @@ class _SSDIntra(torch.autograd.Function):
 
 def ssd_intra(x: torch.Tensor, a: torch.Tensor, B: torch.Tensor, C: torch.Tensor) -> torch.Tensor:
     """``x [b, c, l, h, p]`` (dt applied), ``a [b, c, l, h]`` (A * dt), ``B`` and ``C [b, c, l, g, n]``, fp32: the
-    intra-chunk output ``[b, c, l, h, p]`` of upstream's ``einsum(C B^T * exp(segment_sum(A)), x)``."""
+    intra-chunk output ``[b, c, l, h, p]`` of upstream's ``einsum(C B^T * exp(segment_sum(A)), x)``. ``G`` stays a
+    cuBLAS product, so its gradient reaches ``B`` and ``C`` through autograd. The cumulative decay is taken in fp64,
+    so a segment ``A_cum[l] - A_cum[s]`` is exact to fp32 however long the prefix."""
     G = torch.matmul(C.permute(0, 1, 3, 2, 4), B.permute(0, 1, 3, 4, 2))  # [b, c, g, l, s]
     return _SSDIntra.apply(x, a, G)

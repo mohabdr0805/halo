@@ -1,10 +1,7 @@
-"""Triton kernels for the inter-chunk part of the Mamba-2 chunked scan (SSD), forward and backward: each chunk's state
-``S[c] = sum_l exp(A_cum[c, -1] - A_cum[c, l]) x[c, l]^T B[c, l]``, the state entering each chunk
-``H[c + 1] = exp(A_cum[c, -1]) H[c] + S[c]`` in one pass over the chunks, and its read-out
-``y[c, l] = exp(A_cum[c, l]) C[c, l] H[c]^T``. Upstream joins the chunks with a ``[chunks, chunks]`` decay product per
-head, quadratic in the chunks, and its einsums copy their permuted operands. With ``chunk_owner``, a row of documents
-each starting at a chunk boundary, no state crosses from one document to the next. fp32 products and sums, the
-cumulative decay in fp64 as :mod:`halo.kernels.ssd_intra` takes it. Each program owns its outputs: no atomic."""
+"""Triton kernels for the inter-chunk part of the Mamba-2 chunked scan (SSD), forward and backward: each chunk's
+state, the state entering each chunk in one pass over the chunks, and its read-out. With ``chunk_owner``, a row of
+documents each starting at a chunk boundary, no state crosses from one document to the next. fp32 products and sums,
+the cumulative decay in fp64 as :mod:`halo.kernels.ssd_intra` takes it. Each program owns its outputs: no atomic."""
 
 from __future__ import annotations
 
@@ -281,5 +278,9 @@ def ssd_inter(
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """``x [b, c, l, h, p]`` (dt applied), ``a [b, c, l, h]`` (A * dt), ``B`` and ``C [b, c, l, g, n]``, fp32, from a
     zero state: the inter-chunk output ``[b, c, l, h, p]`` of upstream's chunk scan and the final state
-    ``[b, h, p, n]`` (no gradient). ``chunk_owner [c]``, for a row of one, names each chunk's document."""
+    ``[b, h, p, n]`` (no gradient). ``chunk_owner [c]``, for a row of one, names each chunk's document. Each chunk's
+    state is ``S[c] = sum_l exp(A_cum[c, -1] - A_cum[c, l]) x[c, l]^T B[c, l]``, the state entering each chunk
+    ``H[c + 1] = exp(A_cum[c, -1]) H[c] + S[c]``, and its read-out ``y[c, l] = exp(A_cum[c, l]) C[c, l] H[c]^T``.
+    Upstream joins the chunks with a ``[chunks, chunks]`` decay product per head, quadratic in the chunks, and its
+    einsums copy their permuted operands."""
     return _SSDInter.apply(x, a, B, C, chunk_owner)
