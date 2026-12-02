@@ -72,10 +72,11 @@ _row_layout = TensorMemo(_resolve_row_layout)
 
 def _intra_kernel_fits(x: torch.Tensor, heads_per_group: int) -> bool:
     """The intra-chunk kernel (:mod:`halo.kernels.ssd_intra`) on CUDA, for chunks of whole 32-row blocks, a
-    power-of-two head_dim and heads per group; the einsum chain otherwise."""
+    power-of-two head_dim of at least 16 (``tl.dot``'s smallest operand) and a power-of-two number of heads per group;
+    the einsum chain otherwise."""
     chunk, head_dim = x.shape[2], x.shape[4]
     powers_of_two = head_dim & (head_dim - 1) == 0 and heads_per_group & (heads_per_group - 1) == 0
-    return x.is_cuda and chunk % 32 == 0 and powers_of_two
+    return x.is_cuda and chunk % 32 == 0 and head_dim >= 16 and powers_of_two
 
 
 def _grouped_chunk_scan(hidden_states, dt, A, B, C, chunk_size, D, dt_bias, initial_states, dt_softplus, dt_limit):
@@ -240,14 +241,20 @@ def _patch_mamba_mixer() -> None:
 
 def _patch_gated_norm() -> None:
     """The mixer's gated norm in one Triton pass forward and one backward: eager runs eight fp32 ops over the
-    ``[tokens, intermediate]`` output of the scan per Mamba layer, and runs them again under recompute. Off CUDA, or
-    ungated, upstream's."""
+    ``[tokens, intermediate]`` output of the scan per Mamba layer, and runs them again under recompute. Off CUDA,
+    ungated, in fp64 or with a gate of another shape, upstream's."""
     norm_cls = nemotron_modeling.NemotronHRMSNormGated
     original_forward = norm_cls.forward
+    kernel_dtypes = (torch.float32, torch.bfloat16, torch.float16)
 
     @functools.wraps(original_forward)
     def forward(self, hidden_states, gate=None):
-        if gate is None or not hidden_states.is_cuda:
+        if (
+            gate is None
+            or not hidden_states.is_cuda
+            or hidden_states.dtype not in kernel_dtypes
+            or gate.shape != hidden_states.shape
+        ):
             return original_forward(self, hidden_states, gate)
         return gated_group_rms_norm(hidden_states, gate, self.weight, self.group_size, self.variance_epsilon)
 
