@@ -232,10 +232,9 @@ def test_a_row_of_one_document_takes_no_layout(monkeypatch):
 
 
 def test_documents_start_at_chunk_boundaries():
-    """Each document from a chunk boundary, padded with the zero row past the last token, so no chunk holds two."""
+    """Each document from a chunk boundary, padded with its own last token, so no chunk holds two."""
     gather, scatter, owner = nemotron_h._chunk_aligned((5, 1, 8, 3), 4, torch.device("cpu"))
-    pad = 17
-    assert gather.tolist() == [0, 1, 2, 3, 4, pad, pad, pad, 5, pad, pad, pad, *range(6, 17), pad]
+    assert gather.tolist() == [0, 1, 2, 3, 4, 4, 4, 4, 5, 5, 5, 5, *range(6, 17), 16]
     assert scatter.tolist() == [0, 1, 2, 3, 4, 8, *range(12, 23)]
     assert owner.tolist() == [0, 0, 1, 2, 2, 3]
 
@@ -253,7 +252,7 @@ def test_every_input_reaches_its_documents_through_one_gather():
         seen.add(node)
         names.append(type(node).__name__)
         stack.extend(next_node for next_node, _ in node.next_functions)
-    assert names.count("IndexBackward0") == len(inputs) + 1
+    assert names.count("IndexSelectBackward0") == len(inputs) + 1
 
 
 def test_a_cached_row_of_documents_is_refused():

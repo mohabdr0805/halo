@@ -45,16 +45,17 @@ def _resolve_row_layout(seq_idx: torch.Tensor) -> _RowLayout:
 
 @functools.lru_cache(maxsize=8)
 def _chunk_aligned(lengths: tuple[int, ...], chunk: int, device: torch.device) -> tuple[torch.Tensor, ...]:
-    """Every document from a chunk boundary, padded to the next: the source token of each aligned position (a pad takes
-    the zero row past the last token), each token's aligned position, and each chunk's document."""
+    """Every document from a chunk boundary, padded to the next: the source token of each aligned position, each token's
+    aligned position, and each chunk's document. A pad repeats its document's last token: it sits past every token of
+    that document, so only dropped outputs and the state its next document resets read it, and its gradient is zero."""
     gather: list[int] = []
     scatter: list[int] = []
     owner: list[int] = []
-    start, total = 0, sum(lengths)
+    start = 0
     for document, length in enumerate(lengths):
         chunks = -(-length // chunk)
         scatter += range(len(gather), len(gather) + length)
-        gather += [*range(start, start + length), *[total] * (chunks * chunk - length)]
+        gather += [*range(start, start + length), *[start + length - 1] * (chunks * chunk - length)]
         owner += [document] * chunks
         start += length
     return tuple(torch.tensor(index, dtype=torch.long, device=device) for index in (gather, scatter, owner))
@@ -100,10 +101,14 @@ def _grouped_chunk_scan(
 
     hidden_states = hidden_states.float()
     pad_size = (chunk_size - length % chunk_size) % chunk_size
-    residual = D[..., None] * nemotron_modeling.pad_tensor_by_size(hidden_states, pad_size)
+    # Upstream's pad copies even when there is nothing to pad, as for a whole chunk-sized row or aligned documents.
+    padded = nemotron_modeling.pad_tensor_by_size(hidden_states, pad_size) if pad_size else hidden_states
+    residual = D[..., None] * padded
 
     x, A, B, C = (
         nemotron_modeling.reshape_into_chunks(tensor, pad_size, chunk_size)
+        if pad_size
+        else tensor.reshape(batch, -1, chunk_size, *tensor.shape[2:])
         for tensor in (hidden_states * dt[..., None], A.to(hidden_states.dtype) * dt, B.float(), C.float())
     )
     chunks = x.shape[1]
@@ -158,15 +163,15 @@ def _scan_documents(layout: _RowLayout, hidden_states, dt, A, B, C, chunk_size, 
     lengths = tuple(length for row in layout.lengths_per_row for length in row)
     gather, scatter, owner = _chunk_aligned(lengths, chunk_size, hidden_states.device)
 
+    # index_select over advanced indexing: its backward is an index_add, not a sort of the indices.
     def aligned(tensor: torch.Tensor) -> torch.Tensor:
-        flat = tensor.reshape(-1, *tensor.shape[2:])
-        return torch.cat([flat, flat.new_zeros(1, *flat.shape[1:])])[gather][None]
+        return tensor.reshape(-1, *tensor.shape[2:]).index_select(0, gather)[None]
 
     hidden_states_, dt_, B_, C_ = (aligned(tensor) for tensor in (hidden_states, dt, B, C))
     scanned, _ = _grouped_chunk_scan(
         hidden_states_, dt_, A, B_, C_, chunk_size=chunk_size, chunk_owner=owner, **scan_arguments
     )
-    return scanned[0, scatter].reshape(hidden_states.shape)
+    return scanned[0].index_select(0, scatter).reshape(hidden_states.shape)
 
 
 @functools.wraps(nemotron_modeling.mamba2_chunk_scan)
