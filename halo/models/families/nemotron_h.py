@@ -27,32 +27,11 @@ from halo.runtime.ranks import is_global_main_process
 
 logger = logging.getLogger(__name__)
 
-# Documents share a scan while the padded batch they make costs at most this over their tokens. A short document's cost
-# is mostly the scan's own, so a row of them gains from sharing, and a skewed row pays the longest for every member.
-_MAX_PADDED_AREA = 1.25
-
 
 class _RowLayout(NamedTuple):
-    """Every document in row-major order: each row's lengths, and the documents sharing a padded batch, longest
-    first."""
+    """Every document in row-major order: each row's lengths."""
 
     lengths_per_row: tuple[tuple[int, ...], ...]
-    batches: tuple[tuple[int, ...], ...]
-
-
-def _padded_batches(lengths: list[int]) -> tuple[tuple[int, ...], ...]:
-    batches: list[list[int]] = []
-    tokens = 0
-    for index in sorted(range(len(lengths)), key=lengths.__getitem__, reverse=True):
-        if batches and lengths[batches[-1][0]] * (len(batches[-1]) + 1) <= _MAX_PADDED_AREA * (
-            tokens + lengths[index]
-        ):
-            batches[-1].append(index)
-            tokens += lengths[index]
-        else:
-            batches.append([index])
-            tokens = lengths[index]
-    return tuple(tuple(batch) for batch in batches)
 
 
 def _resolve_row_layout(seq_idx: torch.Tensor) -> _RowLayout:
@@ -60,10 +39,24 @@ def _resolve_row_layout(seq_idx: torch.Tensor) -> _RowLayout:
     per_row: list[list[int]] = [[] for _ in range(batch)]
     for document in row_documents(seq_idx, None, batch, length, seq_idx.device):
         per_row[document.row].append(document.stop - document.start)
-    return _RowLayout(
-        tuple(tuple(lengths) for lengths in per_row),
-        _padded_batches([length for lengths in per_row for length in lengths]),
-    )
+    return _RowLayout(tuple(tuple(lengths) for lengths in per_row))
+
+
+@functools.lru_cache(maxsize=8)
+def _chunk_aligned(lengths: tuple[int, ...], chunk: int, device: torch.device) -> tuple[torch.Tensor, ...]:
+    """Every document from a chunk boundary, padded to the next: the source token of each aligned position (a pad takes
+    the zero row past the last token), each token's aligned position, and each chunk's document."""
+    gather: list[int] = []
+    scatter: list[int] = []
+    owner: list[int] = []
+    start, total = 0, sum(lengths)
+    for document, length in enumerate(lengths):
+        chunks = -(-length // chunk)
+        scatter += range(len(gather), len(gather) + length)
+        gather += [*range(start, start + length), *[total] * (chunks * chunk - length)]
+        owner += [document] * chunks
+        start += length
+    return tuple(torch.tensor(index, dtype=torch.long, device=device) for index in (gather, scatter, owner))
 
 
 # Every Mamba layer of a forward and its recompute read one host copy of the row's boundaries.
@@ -79,10 +72,13 @@ def _intra_kernel_fits(x: torch.Tensor, heads_per_group: int) -> bool:
     return x.is_cuda and chunk % 32 == 0 and head_dim >= 16 and powers_of_two
 
 
-def _grouped_chunk_scan(hidden_states, dt, A, B, C, chunk_size, D, dt_bias, initial_states, dt_softplus, dt_limit):
+def _grouped_chunk_scan(
+    hidden_states, dt, A, B, C, chunk_size, D, dt_bias, initial_states, dt_softplus, dt_limit, chunk_owner=None
+):
     """Upstream's chunk scan, with the state contractions per group, as a group's heads share B and C and upstream
     copies them per head. Letters as upstream's: batch, chunk, l and s positions in a chunk, head, p head_dim, n state;
-    g a group and q a head within it. Returns the output and the state past the last chunk."""
+    g a group and q a head within it. With ``chunk_owner``, each chunk's document in a row of one, no state crosses
+    from one document to the next. Returns the output and the state past the last chunk."""
     batch, length, heads, head_dim = hidden_states.shape
     groups, state_size = B.shape[2:]
     heads_per_group = heads // groups
@@ -124,6 +120,10 @@ def _grouped_chunk_scan(hidden_states, dt, A, B, C, chunk_size, D, dt_bias, init
         else initial_states[:, None].to(dtype=states.dtype, device=states.device)
     )
     decay_chunk = nemotron_modeling.segment_sum(F.pad(A_cumsum[:, :, :, -1], (1, 0)))
+    if chunk_owner is not None:  # the state entering chunk i sums chunks j - 1 of its own document only
+        entering = torch.cat([chunk_owner, chunk_owner[-1:]])
+        leaving = torch.cat([chunk_owner[:1], chunk_owner])
+        decay_chunk = decay_chunk.masked_fill(entering[:, None] != leaving[None, :], float("-inf"))
     joined = torch.cat([previous, states], dim=1)
     new_states = torch.einsum("bzch,bzhpn->bchpn", torch.exp(decay_chunk).transpose(1, 3), joined)
     states, final_state = new_states[:, :-1], new_states[:, -1]
@@ -138,36 +138,20 @@ def _grouped_chunk_scan(hidden_states, dt, A, B, C, chunk_size, D, dt_bias, init
     return (output[:, :length] if pad_size > 0 else output), final_state
 
 
-def _split_documents(tensor: torch.Tensor, lengths_per_row: tuple[tuple[int, ...], ...]) -> list[torch.Tensor]:
-    """One split per row, as one slice per document would zero-fill the whole row per document in the backward."""
-    return [
-        piece for row, lengths in zip(tensor.unbind(0), lengths_per_row, strict=True) for piece in row.split(lengths)
-    ]
+def _scan_documents(layout: _RowLayout, hidden_states, dt, A, B, C, chunk_size, **scan_arguments) -> torch.Tensor:
+    """Every document of the batch in one scan, each from a chunk boundary and a zero state."""
+    lengths = tuple(length for row in layout.lengths_per_row for length in row)
+    gather, scatter, owner = _chunk_aligned(lengths, chunk_size, hidden_states.device)
 
+    def aligned(tensor: torch.Tensor) -> torch.Tensor:
+        flat = tensor.reshape(-1, *tensor.shape[2:])
+        return torch.cat([flat, flat.new_zeros(1, *flat.shape[1:])])[gather][None]
 
-def _padded_stack(pieces: list[torch.Tensor]) -> torch.Tensor:
-    longest = pieces[0].shape[0]
-    return torch.stack(
-        [
-            piece
-            if piece.shape[0] == longest
-            else F.pad(piece, (0, 0) * (piece.dim() - 1) + (0, longest - piece.shape[0]))
-            for piece in pieces
-        ]
+    hidden_states_, dt_, B_, C_ = (aligned(tensor) for tensor in (hidden_states, dt, B, C))
+    scanned, _ = _grouped_chunk_scan(
+        hidden_states_, dt_, A, B_, C_, chunk_size=chunk_size, chunk_owner=owner, **scan_arguments
     )
-
-
-def _scan_documents(layout: _RowLayout, hidden_states, dt, A, B, C, **scan_arguments) -> torch.Tensor:
-    """Each document alone from a zero state, chunks counted from its first token, whichever row and batch it takes."""
-    pieces = [_split_documents(tensor, layout.lengths_per_row) for tensor in (hidden_states, dt, B, C)]
-    lengths = [length for row in layout.lengths_per_row for length in row]
-    outputs: list[torch.Tensor | None] = [None] * len(lengths)
-    for batch in layout.batches:
-        hidden_batch, dt_batch, b_batch, c_batch = (_padded_stack([part[i] for i in batch]) for part in pieces)
-        scanned, _ = _grouped_chunk_scan(hidden_batch, dt_batch, A, b_batch, c_batch, **scan_arguments)
-        for index, row in zip(batch, scanned.unbind(0), strict=True):
-            outputs[index] = row[: lengths[index]]
-    return torch.cat(outputs).reshape(hidden_states.shape)
+    return scanned[0, scatter].reshape(hidden_states.shape)
 
 
 @functools.wraps(nemotron_modeling.mamba2_chunk_scan)

@@ -223,7 +223,7 @@ def test_documents_of_several_rows_stay_on_their_rows():
 
 
 def test_a_row_of_one_document_takes_no_layout(monkeypatch):
-    """The markers a one-document row carries change nothing, and cost it no split and stack."""
+    """The markers a one-document row carries change nothing, and cost it no gather."""
     monkeypatch.setattr(nemotron_h, "_scan_documents", lambda *_a, **_k: pytest.fail("re-laid one document"))
     inputs = _scan_inputs(2, 24)
     seq_idx = torch.zeros(2, 24, dtype=torch.int32)
@@ -231,28 +231,17 @@ def test_a_row_of_one_document_takes_no_layout(monkeypatch):
     assert _rel(out, _STOCK_SCAN(**inputs, **_scan_arguments())) < _EXACT
 
 
-@pytest.mark.parametrize(
-    ("lengths", "batches"),
-    [
-        ([128] * 64, 1),
-        ([4096, 2048, 1024, 512, 256, 128, 64, 64], 7),
-        ([1], 1),
-    ],
-    ids=["many_short", "skewed", "one"],
-)
-def test_documents_share_a_scan_only_within_the_padded_area(lengths, batches):
-    planned = nemotron_h._padded_batches(lengths)
-    assert len(planned) == batches
-    assert sorted(index for batch in planned for index in batch) == list(range(len(lengths)))
-    for batch in planned:
-        members = [lengths[index] for index in batch]
-        assert members[0] == max(members), "the padded width is its first member's"
-        assert members[0] * len(members) <= nemotron_h._MAX_PADDED_AREA * sum(members)
+def test_documents_start_at_chunk_boundaries():
+    """Each document from a chunk boundary, padded with the zero row past the last token, so no chunk holds two."""
+    gather, scatter, owner = nemotron_h._chunk_aligned((5, 1, 8, 3), 4, torch.device("cpu"))
+    pad = 17
+    assert gather.tolist() == [0, 1, 2, 3, 4, pad, pad, pad, 5, pad, pad, pad, *range(6, 17), pad]
+    assert scatter.tolist() == [0, 1, 2, 3, 4, 8, *range(12, 23)]
+    assert owner.tolist() == [0, 0, 1, 2, 2, 3]
 
 
-def test_every_input_reaches_its_documents_through_one_split():
-    """One slice per document would zero-fill the whole row per document in the backward, quadratic on a short-document
-    row; a split's backward joins them at once."""
+def test_every_input_reaches_its_documents_through_one_gather():
+    """One gather per input and one back, whatever the number of documents: the backward scatters each once."""
     lengths = (4,) * 16
     inputs = _scan_inputs(1, sum(lengths), requires_grad=True)
     out = nemotron_h._document_chunk_scan(**inputs, **_scan_arguments(), seq_idx=_seq_idx(lengths))
@@ -264,7 +253,7 @@ def test_every_input_reaches_its_documents_through_one_split():
         seen.add(node)
         names.append(type(node).__name__)
         stack.extend(next_node for next_node, _ in node.next_functions)
-    assert names.count("SplitWithSizesBackward0") == len(inputs)
+    assert names.count("IndexBackward0") == len(inputs) + 1
 
 
 def test_a_cached_row_of_documents_is_refused():
