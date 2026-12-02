@@ -1,7 +1,7 @@
 #!/usr/bin/env python
 """Nemotron-H's Mamba block at the release's shape on the CUDA conv kernel, whose packed path and recompute only run
-here: documents equal themselves alone, each GC mode equals no GC, the grouped body equals upstream's, and the recompute
-stays under its per-token memory bar."""
+here: documents equal themselves alone, each GC mode equals no GC, the grouped body and the gated norm kernel equal
+upstream's, and the recompute stays under its per-token memory bar."""
 
 import functools
 import statistics
@@ -34,6 +34,10 @@ _IN_PROJ_SCALE = 50.0
 _ISOLATED = 2e-2
 _CROSSED = 1e-1
 _FP32_SCAN = 1e-5
+# The norm kernel against upstream's fp32 body: summation order only, then the bf16 rounding of the gate's and the
+# weight's gradients.
+_FP32_NORM = 1e-6
+_BF16_NORM_GRAD = 1e-3
 _GC_GRAD_REL = 5e-3
 # Peak net of the block's gradients, reentrant recompute, with the per-group scan.
 _RECOMPUTE_MB_PER_TOKEN = 0.85
@@ -156,6 +160,29 @@ def test_the_grouped_body_equals_upstreams(device: torch.device, stock_scan) -> 
         assert fro_rel_err(grads[key], upstream_grad) <= _FP32_SCAN, key
 
 
+def test_the_gated_norm_kernel_equals_upstreams(device: torch.device) -> None:
+    """As the mixer calls it: the scan's fp32 output, a bf16 gate and weight; output and every gradient. The block's
+    graph holds the kernel's backward."""
+    block = _block(device)
+    norm = block.mixer.norm
+    tokens, width = _ROW_TOKENS, norm.weight.numel()
+    generator = torch.Generator(device=device).manual_seed(_SEED)
+    hidden = torch.randn(1, tokens, width, generator=generator, device=device).requires_grad_(True)
+    gate = torch.randn(1, tokens, width, generator=generator, device=device, dtype=torch.bfloat16)
+    gate.requires_grad_(True)
+    grad = torch.randn(1, tokens, width, generator=generator, device=device)
+    results = []
+    for forward in (type(norm).forward.__wrapped__, type(norm).forward):
+        output = forward(norm, hidden, gate)
+        results.append((output, *torch.autograd.grad(output, (hidden, gate, norm.weight), grad)))
+    (upstream, *upstream_grads), (ours, *grads) = results
+    assert ours.dtype == upstream.dtype and fro_rel_err(ours, upstream) <= _FP32_NORM
+    bounds = (_FP32_NORM, _BF16_NORM_GRAD, _BF16_NORM_GRAD)
+    for name, value, reference, bound in zip(("hidden", "gate", "weight"), grads, upstream_grads, bounds, strict=True):
+        assert value.dtype == reference.dtype and fro_rel_err(value, reference) <= bound, name
+    assert "_GatedGroupRMSNormBackward" in _graph_names(block(_hidden(2048, device)))
+
+
 def _checkpointed(block, use_reentrant: bool | None):
     """The layer's own checkpoint path, as a trainer enables it."""
     block.gradient_checkpointing = use_reentrant is not None
@@ -239,6 +266,9 @@ def run(ctx):
     )
     record_check(
         checks, "the_grouped_body_equals_upstreams", lambda: test_the_grouped_body_equals_upstreams(device, stock_scan)
+    )
+    record_check(
+        checks, "the_gated_norm_kernel_equals_upstreams", lambda: test_the_gated_norm_kernel_equals_upstreams(device)
     )
     for use_reentrant in (True, False):
         for name, lengths in (("whole_row", None), ("documents", _DOCUMENTS["even"])):

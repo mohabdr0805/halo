@@ -11,73 +11,69 @@ import triton
 import triton.language as tl
 from torch.autograd.function import once_differentiable
 
-# Rows one program walks through; the weight gradient keeps one fp32 partial per block of rows.
-_ROWS = 32
+# Rows per program, R at a time, and warps: the best of a sweep on H100 at 2k, 8k and 32k tokens, within 2% of each
+# size's own best. The weight gradient keeps one fp32 partial per program.
+_ROWS, _R, _WARPS = 32, 1, 4
 
 
 @triton.jit
-def _gated(x_ptr, gate_ptr, offs, mask):
-    x = tl.load(x_ptr + offs, mask=mask, other=0.0).to(tl.float32)
-    g = tl.load(gate_ptr + offs, mask=mask, other=0.0).to(tl.float32)
-    return x, g, x * (g * tl.sigmoid(g))
+def _tile(row0, gi, rows, features, group, R: tl.constexpr, BLOCK: tl.constexpr):
+    r = row0 + tl.arange(0, R)
+    c = tl.arange(0, BLOCK)
+    mask = (r < rows)[:, None] & (c < group)[None, :]
+    return r, r.to(tl.int64)[:, None] * features + (gi * group + c)[None, :], mask
 
 
 @triton.jit
 def _fwd_kernel(
     x_ptr, gate_ptr, w_ptr, out_ptr, rstd_ptr, rows, features, group, eps,
-    ROWS: tl.constexpr, BLOCK: tl.constexpr, ROUND_X: tl.constexpr,
+    ROWS: tl.constexpr, R: tl.constexpr, BLOCK: tl.constexpr, ROUND_X: tl.constexpr,
 ):  # fmt: skip
-    row0 = tl.program_id(0) * ROWS
     gi = tl.program_id(1)
-    cols = gi * group + tl.arange(0, BLOCK)
-    in_group = tl.arange(0, BLOCK) < group
-    w = tl.load(w_ptr + cols, mask=in_group, other=0.0).to(tl.float32)
+    c = tl.arange(0, BLOCK)
+    w = tl.load(w_ptr + gi * group + c, mask=c < group, other=0.0).to(tl.float32)[None, :]
     groups = features // group
-    for r in tl.range(0, ROWS):
-        row = row0 + r
-        if row < rows:
-            offs = row.to(tl.int64) * features + cols
-            _, _, z = _gated(x_ptr, gate_ptr, offs, in_group)
-            rstd = tl.rsqrt(tl.sum(z * z, axis=0) / group + eps)
-            tl.store(rstd_ptr + row * groups + gi, rstd)
-            n = z * rstd
-            if ROUND_X:  # the eager form casts back to the input's dtype before the weight
-                n = n.to(x_ptr.dtype.element_ty).to(tl.float32)
-            tl.store(out_ptr + offs, (w * n).to(out_ptr.dtype.element_ty), mask=in_group)
+    for start in tl.range(0, ROWS, R):
+        r, offs, mask = _tile(tl.program_id(0) * ROWS + start, gi, rows, features, group, R, BLOCK)
+        x = tl.load(x_ptr + offs, mask=mask, other=0.0).to(tl.float32)
+        g = tl.load(gate_ptr + offs, mask=mask, other=0.0).to(tl.float32)
+        z = x * (g * tl.sigmoid(g))
+        rstd = tl.rsqrt(tl.sum(z * z, axis=1) / group + eps)
+        tl.store(rstd_ptr + r * groups + gi, rstd, mask=r < rows)
+        n = z * rstd[:, None]
+        if ROUND_X:  # the eager form casts back to the input's dtype before the weight
+            n = n.to(x_ptr.dtype.element_ty).to(tl.float32)
+        tl.store(out_ptr + offs, (w * n).to(out_ptr.dtype.element_ty), mask=mask)
 
 
 @triton.jit
 def _bwd_kernel(
     dy_ptr, x_ptr, gate_ptr, w_ptr, rstd_ptr, dx_ptr, dgate_ptr, dw_ptr, rows, features, group,
-    ROWS: tl.constexpr, BLOCK: tl.constexpr, ROUND_X: tl.constexpr,
+    ROWS: tl.constexpr, R: tl.constexpr, BLOCK: tl.constexpr, ROUND_X: tl.constexpr,
 ):  # fmt: skip
-    # With z = x * silu(g), n = z * r, r = rsqrt(mean(z^2) + eps), y = w * n: dz = r * (dn - n * mean(dn * n)), dn = w * dy.
-    row0 = tl.program_id(0) * ROWS
+    # z = x * silu(g), n = z * r, r = rsqrt(mean(z^2) + eps), y = w * n: dz = r * (dn - n * mean(dn * n)), dn = w * dy.
     gi = tl.program_id(1)
-    cols = gi * group + tl.arange(0, BLOCK)
-    in_group = tl.arange(0, BLOCK) < group
-    w = tl.load(w_ptr + cols, mask=in_group, other=0.0).to(tl.float32)
+    c = tl.arange(0, BLOCK)
+    w = tl.load(w_ptr + gi * group + c, mask=c < group, other=0.0).to(tl.float32)[None, :]
     groups = features // group
     dw = tl.zeros((BLOCK,), dtype=tl.float32)
-    for r in tl.range(0, ROWS):
-        row = row0 + r
-        if row < rows:
-            offs = row.to(tl.int64) * features + cols
-            x, g, z = _gated(x_ptr, gate_ptr, offs, in_group)
-            rstd = tl.load(rstd_ptr + row * groups + gi)
-            dy = tl.load(dy_ptr + offs, mask=in_group, other=0.0).to(tl.float32)
-            n = z * rstd
-            n_out = n
-            if ROUND_X:
-                n_out = n.to(x_ptr.dtype.element_ty).to(tl.float32)
-            dw += dy * n_out
-            dn = dy * w
-            dz = rstd * (dn - n * (tl.sum(dn * n, axis=0) / group))
-            s = tl.sigmoid(g)
-            tl.store(dx_ptr + offs, (dz * g * s).to(dx_ptr.dtype.element_ty), mask=in_group)
-            dg = dz * x * s * (1.0 + g * (1.0 - s))
-            tl.store(dgate_ptr + offs, dg.to(dgate_ptr.dtype.element_ty), mask=in_group)
-    tl.store(dw_ptr + tl.program_id(0).to(tl.int64) * features + cols, dw, mask=in_group)
+    for start in tl.range(0, ROWS, R):
+        r, offs, mask = _tile(tl.program_id(0) * ROWS + start, gi, rows, features, group, R, BLOCK)
+        x = tl.load(x_ptr + offs, mask=mask, other=0.0).to(tl.float32)
+        g = tl.load(gate_ptr + offs, mask=mask, other=0.0).to(tl.float32)
+        dy = tl.load(dy_ptr + offs, mask=mask, other=0.0).to(tl.float32)
+        rstd = tl.load(rstd_ptr + r * groups + gi, mask=r < rows, other=0.0)[:, None]
+        s = tl.sigmoid(g)
+        n = x * (g * s) * rstd
+        n_out = n
+        if ROUND_X:
+            n_out = n.to(x_ptr.dtype.element_ty).to(tl.float32)
+        dw += tl.sum(dy * n_out, axis=0)
+        dn = dy * w
+        dz = rstd * (dn - n * (tl.sum(dn * n, axis=1) / group)[:, None])
+        tl.store(dx_ptr + offs, (dz * g * s).to(dx_ptr.dtype.element_ty), mask=mask)
+        tl.store(dgate_ptr + offs, (dz * x * s * (1.0 + g * (1.0 - s))).to(dgate_ptr.dtype.element_ty), mask=mask)
+    tl.store(dw_ptr + tl.program_id(0).to(tl.int64) * features + gi * group + c, dw, mask=c < group)
 
 
 def _launch_shape(rows: int, features: int, group: int):
@@ -89,14 +85,18 @@ class _GatedGroupRMSNorm(torch.autograd.Function):
     def forward(ctx, x: torch.Tensor, gate: torch.Tensor, weight: torch.Tensor, group: int, eps: float):
         shape, features = x.shape, x.shape[-1]
         if features % group or gate.shape != shape or weight.shape != (features,):
-            raise ValueError(f"x {tuple(shape)}, gate {tuple(gate.shape)}, weight {tuple(weight.shape)}, group {group}")
-        x, gate, weight = x.reshape(-1, features).contiguous(), gate.reshape(-1, features).contiguous(), weight.contiguous()
+            raise ValueError(f"x {tuple(shape)} gate {tuple(gate.shape)} weight {tuple(weight.shape)} group {group}")
+        x, gate = x.reshape(-1, features).contiguous(), gate.reshape(-1, features).contiguous()
+        weight = weight.contiguous()
         rows = x.shape[0]
         grid, block = _launch_shape(rows, features, group)
         out = torch.empty_like(x, dtype=torch.promote_types(weight.dtype, x.dtype))
         rstd = torch.empty(rows, features // group, device=x.device, dtype=torch.float32)
         round_x = x.dtype != torch.float32
-        _fwd_kernel[grid](x, gate, weight, out, rstd, rows, features, group, eps, ROWS=_ROWS, BLOCK=block, ROUND_X=round_x)
+        _fwd_kernel[grid](
+            x, gate, weight, out, rstd, rows, features, group, eps,
+            ROWS=_ROWS, R=_R, BLOCK=block, ROUND_X=round_x, num_warps=_WARPS,
+        )  # fmt: skip
         ctx.save_for_backward(x, gate, weight, rstd)
         ctx.group, ctx.round_x = group, round_x
         return out.view(shape)
@@ -111,13 +111,13 @@ class _GatedGroupRMSNorm(torch.autograd.Function):
         dw = torch.empty(grid[0], features, device=x.device, dtype=torch.float32)
         _bwd_kernel[grid](
             dy.reshape(rows, features).contiguous(), x, gate, weight, rstd, dx, dgate, dw, rows, features, ctx.group,
-            ROWS=_ROWS, BLOCK=block, ROUND_X=ctx.round_x,
+            ROWS=_ROWS, R=_R, BLOCK=block, ROUND_X=ctx.round_x, num_warps=_WARPS,
         )  # fmt: skip
         shape = dy.shape
         return dx.view(shape), dgate.view(shape), dw.sum(0).to(weight.dtype), None, None
 
 
 def gated_group_rms_norm(x: torch.Tensor, gate: torch.Tensor, weight: torch.Tensor, group: int, eps: float):
-    """``weight * rms_norm(x * silu(gate))``, the mean of squares taken per ``group`` consecutive features, in fp32; the
-    output takes the dtype ``weight * x`` would. Same roundings as ``NemotronHRMSNormGated``."""
+    """``weight * rms_norm(x * silu(gate))``, the mean of squares taken per ``group`` consecutive features, in fp32;
+    the output takes the dtype ``weight * x`` would. Same roundings as ``NemotronHRMSNormGated``."""
     return _GatedGroupRMSNorm.apply(x, gate, weight, group, eps)

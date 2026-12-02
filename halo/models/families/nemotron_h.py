@@ -1,6 +1,7 @@
 """Toolkit patches for upstream Nemotron-H and its Radio vision tower: the Mamba scan rewritten per group and per
-document, and the two values no serving engine reads the way upstream's trainer does. Idempotent; a moved upstream
-signature fails loud. The composite's head accessors, which change no forward, are set at import."""
+document, the mixer's gated norm on a Triton kernel, and the two values no serving engine reads the way upstream's
+trainer does. Idempotent; a moved upstream signature fails loud. The composite's head accessors, which change no
+forward, are set at import."""
 
 import functools
 import logging
@@ -15,6 +16,7 @@ import transformers.models.nemotron_h_omni.modeling_nemotron_h_omni as omni_mode
 import transformers.models.radio.modeling_radio as radio_modeling
 from torch import nn
 
+from halo.kernels.gated_group_norm import gated_group_rms_norm
 from halo.models.attention.tensor_memo import TensorMemo
 from halo.models.gradient_checkpointing import patch_layer_forward
 from halo.models.row_documents import row_documents
@@ -225,6 +227,22 @@ def _patch_mamba_mixer() -> None:
     patch_layer_forward(mixer_cls, forward)
 
 
+def _patch_gated_norm() -> None:
+    """The mixer's gated norm in one Triton pass forward and one backward: eager runs eight fp32 ops over the
+    ``[tokens, intermediate]`` output of the scan per Mamba layer, and runs them again under recompute. Off CUDA, or
+    ungated, upstream's."""
+    norm_cls = nemotron_modeling.NemotronHRMSNormGated
+    original_forward = norm_cls.forward
+
+    @functools.wraps(original_forward)
+    def forward(self, hidden_states, gate=None):
+        if gate is None or not hidden_states.is_cuda:
+            return original_forward(self, hidden_states, gate)
+        return gated_group_rms_norm(hidden_states, gate, self.weight, self.group_size, self.variance_epsilon)
+
+    norm_cls.forward = forward
+
+
 def _require_peft_mamba_target_check():
     check = getattr(peft_tuners_utils, "_check_lora_target_modules_mamba", None)
     if check is None:
@@ -313,16 +331,20 @@ def apply_nemotron_h_patches() -> None:
     verify_upstream_parameters(
         mixer_cls.forward, ("self", "hidden_states", "cache", "attention_mask", "kwargs"), patch
     )
+    verify_upstream_parameters(
+        nemotron_modeling.NemotronHRMSNormGated.forward, ("self", "hidden_states", "gate"), patch
+    )
     verify_upstream_parameters(radio_modeling.RadioLayerScale.__init__, ("self", "config"), patch)
     peft_mamba_check = _require_peft_mamba_target_check()
     verify_upstream_parameters(peft_mamba_check, ("peft_config", "model", "target_name"), patch)
     nemotron_modeling.mamba2_chunk_scan = _document_chunk_scan
     nemotron_modeling.mamba2_split_conv1d_scan_combined = _no_fused_scan
     _patch_mamba_mixer()
+    _patch_gated_norm()
     _patch_radio_layer_scale()
     _patch_peft_mamba_target_check(peft_mamba_check)
     if is_global_main_process():
         logger.info(
-            "Patched Nemotron-H's Mamba scan per group and document, its time-step limit, Radio's lambda1, and PEFT's "
-            "Mamba target check to admit out_proj"
+            "Patched Nemotron-H's Mamba scan per group and document, its time-step limit, its gated norm onto a "
+            "Triton kernel, Radio's lambda1, and PEFT's Mamba target check to admit out_proj"
         )
