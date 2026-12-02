@@ -50,11 +50,11 @@ def _fwd_kernel(
 
 @triton.jit
 def _dx_kernel(
-    dy_ptr, x_ptr, acum_ptr, g_ptr, dx_ptr, xdx_ptr, hpg,
+    dy_ptr, acum_ptr, g_ptr, dx_ptr, hpg,
     sx_bc, sx_l, sx_h, sa_bc, sa_l, sg_bc, sg_g,
     L: tl.constexpr, P: tl.constexpr, BL: tl.constexpr, PREC: tl.constexpr,
 ):  # fmt: skip
-    # dx[s] = sum_{l >= s} M[l, s] dy[l]; and <x[s], dx[s]> for the decay's gradient.
+    # dx[s] = sum_{l >= s} M[l, s] dy[l]
     bc = tl.program_id(0).to(tl.int64)
     h = tl.program_id(1)
     sb = tl.program_id(2)
@@ -70,27 +70,20 @@ def _dx_kernel(
         dy = tl.load(dy_ptr + x_off + rl[:, None] * sx_l + rp[None, :])
         dx += tl.dot(tl.trans(m), dy, input_precision=PREC)
     tl.store(dx_ptr + x_off + rs[:, None] * sx_l + rp[None, :], dx)
-    x = tl.load(x_ptr + x_off + rs[:, None] * sx_l + rp[None, :])
-    tl.store(xdx_ptr + a_off + rs * sa_l, tl.sum(x * dx, axis=1))
 
 
 @triton.jit
 def _dg_kernel(
-    dy_ptr, x_ptr, y_ptr, acum_ptr, dg_ptr, dyy_ptr, hpg,
+    dy_ptr, x_ptr, acum_ptr, dg_ptr, hpg,
     sx_bc, sx_l, sx_h, sa_bc, sa_l, sg_bc, sg_g,
     L: tl.constexpr, P: tl.constexpr, BL: tl.constexpr, PREC: tl.constexpr,
 ):  # fmt: skip
-    # dG[l, s] = sum over the group's heads of decay[l, s] <dy[l], x[s]>; and <dy[l], y[l]> per head.
+    # dG[l, s] = sum over the group's heads of decay[l, s] <dy[l], x[s]>
     bc = tl.program_id(0).to(tl.int64)
     g = tl.program_id(1)
     lb = tl.program_id(2)
     rl = lb * BL + tl.arange(0, BL)
     rp = tl.arange(0, P)
-    for q in range(0, hpg):
-        h = g * hpg + q
-        off = bc * sx_bc + h * sx_h + rl[:, None] * sx_l + rp[None, :]
-        dyy = tl.sum(tl.load(dy_ptr + off) * tl.load(y_ptr + off), axis=1)
-        tl.store(dyy_ptr + bc * sa_bc + h + rl * sa_l, dyy)
     g_off = bc * sg_bc + g * sg_g
     for sb in range(0, lb + 1):
         rs = sb * BL + tl.arange(0, BL)
@@ -103,6 +96,37 @@ def _dg_kernel(
             dots = tl.dot(dy, tl.trans(x), input_precision=PREC)
             acc += dots * _decay(acum_ptr, bc * sa_bc + h, rl, rs, sa_l)
         tl.store(dg_ptr + g_off + rl[:, None] * L + rs[None, :], acc)
+
+
+@triton.jit
+def _da_kernel(
+    dy_ptr, x_ptr, acum_ptr, g_ptr, part_ptr, hpg,
+    sx_bc, sx_l, sx_h, sa_bc, sa_l, sg_bc, sg_g,
+    L: tl.constexpr, P: tl.constexpr, BL: tl.constexpr, PREC: tl.constexpr,
+):  # fmt: skip
+    # The decay's gradient summed where it acts: d/da[k] = sum over l >= k > s of Q[l, s], Q = M * <dy[l], x[s]>. This
+    # program's rows l give part[lb, k]; the blocks of l sum on the host. Walking s in order, R carries sum_{s' < s} Q.
+    bc = tl.program_id(0).to(tl.int64)
+    h = tl.program_id(1)
+    lb = tl.program_id(2)
+    rl = lb * BL + tl.arange(0, BL)
+    rp = tl.arange(0, P)
+    x_off = bc * sx_bc + h * sx_h
+    a_off = bc * sa_bc + h
+    g_off = bc * sg_bc + (h // hpg) * sg_g
+    dy = tl.load(dy_ptr + x_off + rl[:, None] * sx_l + rp[None, :])
+    rb = tl.arange(0, BL)
+    before = (rb[:, None] < rb[None, :]).to(tl.float32)  # before[s, k] = s < k: Q @ before sums each row past k
+    carry = tl.zeros((BL,), dtype=tl.float32)
+    for sb in range(0, lb + 1):
+        rs = sb * BL + tl.arange(0, BL)
+        m = tl.load(g_ptr + g_off + rl[:, None] * L + rs[None, :]) * _decay(acum_ptr, a_off, rl, rs, sa_l)
+        x = tl.load(x_ptr + x_off + rs[:, None] * sx_l + rp[None, :])
+        q = tl.dot(dy, tl.trans(x), input_precision=PREC) * m
+        r = carry[:, None] + tl.dot(q, before, input_precision=PREC)  # sum over s' < k of Q[l, s'], k in this block
+        part = tl.sum(tl.where(rl[:, None] >= rs[None, :], r, 0.0), axis=0)
+        tl.store(part_ptr + (bc * (L // BL) + lb) * L * (sa_l) + rs * sa_l + h, part)
+        carry += tl.sum(q, axis=1)
 
 
 def _launch(kernel, grid_mid: int, *tensors, x, acum, G, hpg):
@@ -125,24 +149,22 @@ class _SSDIntra(torch.autograd.Function):
         acum = torch.cumsum(a.double(), dim=2).contiguous()
         y = torch.empty_like(x)
         _launch(_fwd_kernel, heads, x, acum, G, y, x=x, acum=acum, G=G, hpg=heads // groups)
-        ctx.save_for_backward(x, acum, G, y)
+        ctx.save_for_backward(x, acum, G)
         return y
 
     @staticmethod
     @once_differentiable
     def backward(ctx, dy: torch.Tensor):
-        x, acum, G, y = ctx.saved_tensors
-        heads, groups = x.shape[3], G.shape[2]
+        x, acum, G = ctx.saved_tensors
+        batch, chunks, length, heads = acum.shape
+        hpg = heads // G.shape[2]
         dy = dy.contiguous()
         dx, dG = torch.empty_like(x), torch.zeros_like(G)
-        xdx, dyy = torch.empty_like(acum, dtype=torch.float32), torch.empty_like(acum, dtype=torch.float32)
-        hpg = heads // groups
-        _launch(_dx_kernel, heads, dy, x, acum, G, dx, xdx, x=x, acum=acum, G=G, hpg=hpg)
-        _launch(_dg_kernel, groups, dy, x, y, acum, dG, dyy, x=x, acum=acum, G=G, hpg=hpg)
-        # d/dA_cum[l] = <dy[l], y[l]> - <x[l], dx[l]>, then back through the cumulative sum: a suffix sum per chunk.
-        d_acum = dyy.double() - xdx.double()
-        da = d_acum.flip(2).cumsum(2).flip(2)
-        return dx, da.to(torch.float32), dG
+        part = torch.zeros(batch * chunks, length // _BL, length, heads, device=x.device, dtype=torch.float32)
+        _launch(_dx_kernel, heads, dy, acum, G, dx, x=x, acum=acum, G=G, hpg=hpg)
+        _launch(_dg_kernel, G.shape[2], dy, x, acum, dG, x=x, acum=acum, G=G, hpg=hpg)
+        _launch(_da_kernel, heads, dy, x, acum, G, part, x=x, acum=acum, G=G, hpg=hpg)
+        return dx, part.sum(1).view(acum.shape), dG
 
 
 def ssd_intra(x: torch.Tensor, a: torch.Tensor, B: torch.Tensor, C: torch.Tensor) -> torch.Tensor:
