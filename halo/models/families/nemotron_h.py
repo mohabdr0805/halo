@@ -17,6 +17,7 @@ import transformers.models.radio.modeling_radio as radio_modeling
 from torch import nn
 
 from halo.kernels.gated_group_norm import gated_group_rms_norm
+from halo.kernels.ssd_intra import ssd_intra
 from halo.models.attention.tensor_memo import TensorMemo
 from halo.models.gradient_checkpointing import patch_layer_forward
 from halo.models.row_documents import row_documents
@@ -69,6 +70,13 @@ def _resolve_row_layout(seq_idx: torch.Tensor) -> _RowLayout:
 _row_layout = TensorMemo(_resolve_row_layout)
 
 
+def _intra_kernel_fits(x: torch.Tensor) -> bool:
+    """The intra-chunk kernel (:mod:`halo.kernels.ssd_intra`) on CUDA, for chunks of whole 32-row blocks and a
+    power-of-two head_dim; the einsum chain otherwise."""
+    chunk, head_dim = x.shape[2], x.shape[4]
+    return x.is_cuda and chunk % 32 == 0 and head_dim & (head_dim - 1) == 0
+
+
 def _grouped_chunk_scan(hidden_states, dt, A, B, C, chunk_size, D, dt_bias, initial_states, dt_softplus, dt_limit):
     """Upstream's chunk scan, with the state contractions per group, as a group's heads share B and C and upstream
     copies them per head. Letters as upstream's: batch, chunk, l and s positions in a chunk, head, p head_dim, n state;
@@ -91,15 +99,17 @@ def _grouped_chunk_scan(hidden_states, dt, A, B, C, chunk_size, D, dt_bias, init
         for tensor in (hidden_states * dt[..., None], A.to(hidden_states.dtype) * dt, B.float(), C.float())
     )
     chunks = x.shape[1]
+    y_diag = ssd_intra(x, A, B, C) if _intra_kernel_fits(x) else None
     A = A.permute(0, 3, 1, 2)
     A_cumsum = torch.cumsum(A, dim=-1)
 
-    L = torch.exp(nemotron_modeling.segment_sum(A))
-    G = torch.einsum("bclgn,bcsgn->bclsg", C, B)
-    M = G.repeat_interleave(heads_per_group, dim=-1) * L.permute(0, 2, 3, 4, 1)
-    del G, L
-    y_diag = torch.einsum("bclsh,bcshp->bclhp", M, x)
-    del M
+    if y_diag is None:
+        L = torch.exp(nemotron_modeling.segment_sum(A))
+        G = torch.einsum("bclgn,bcsgn->bclsg", C, B)
+        M = G.repeat_interleave(heads_per_group, dim=-1) * L.permute(0, 2, 3, 4, 1)
+        del G, L
+        y_diag = torch.einsum("bclsh,bcshp->bclhp", M, x)
+        del M
 
     decay = torch.exp(A_cumsum[:, :, :, -1:] - A_cumsum).permute(0, 2, 3, 1)[..., None]
     x_decay = (x * decay).reshape(batch, chunks, chunk_size, groups, heads_per_group, head_dim)
