@@ -1,7 +1,7 @@
 #!/usr/bin/env python
 """Nemotron-H's Mamba block at the release's shape on the CUDA conv kernel, whose packed path and recompute only run
-here: documents equal themselves alone, each GC mode equals no GC, the grouped body and the gated norm kernel equal
-upstream's, and the recompute stays under its per-token memory bar."""
+here: the load's warm-up leaves no kernel to compile, documents equal themselves alone, each GC mode equals no GC, the
+grouped body and the gated norm kernel equal upstream's, and the recompute stays under its per-token memory bar."""
 
 import functools
 import statistics
@@ -13,8 +13,9 @@ from torch.utils.checkpoint import checkpoint
 from transformers import NemotronHConfig
 from transformers.models.nemotron_h import modeling_nemotron_h as nemotron_modeling
 
+from halo.kernels import gated_group_norm, ssd_inter, ssd_intra
 from halo.models.families import nemotron_h
-from halo.models.families.nemotron_h import apply_nemotron_h_patches
+from halo.models.families.nemotron_h import apply_nemotron_h_patches, warm_nemotron_h_kernels
 from tests.common.harness import gpu_test_main, record_check
 from tests.common.models import NEMOTRON_H_RELEASE_TEXT_CONFIG
 from tests.common.numerics import fro_rel_err, max_abs_rel_err
@@ -85,6 +86,32 @@ def _graph_names(output: torch.Tensor) -> set[str]:
         names.add(type(node).__name__)
         stack.extend(next_node for next_node, _ in node.next_functions)
     return names
+
+
+def _compiled_variants() -> int:
+    """Every variant the scan and norm kernels have compiled or loaded in this process."""
+    kernels = [
+        kernel
+        for module in (ssd_intra, ssd_inter, gated_group_norm)
+        for kernel in vars(module).values()
+        if hasattr(kernel, "device_caches")
+    ]
+    return sum(len(cache[0]) for kernel in kernels for cache in kernel.device_caches.values())
+
+
+def test_the_warm_up_leaves_no_kernel_to_compile(device: torch.device) -> None:
+    """Runs first, on kernels nothing has launched: past the load's warm-up, a whole row and documents at another
+    length compile nothing, as a first compile mid-run stalls every peer in the next collective."""
+    block = _block(device)
+    warm_nemotron_h_kernels(block)
+    warm = _compiled_variants()
+    assert warm > 0, "the warm-up compiled nothing"
+    for lengths in (None, _DOCUMENTS["skewed"], (1000, 3000)):
+        tokens = _ROW_TOKENS if lengths is None else sum(lengths)
+        kwargs = {} if lengths is None else {"seq_idx": _seq_idx(lengths, device)}
+        _loss_and_grads(block, _hidden(tokens, device).requires_grad_(True), None, **kwargs)
+    log(f"  {warm} variants after the warm-up, {_compiled_variants()} after the steps")
+    assert _compiled_variants() == warm, f"{_compiled_variants() - warm} variants compiled past the warm-up"
 
 
 def test_the_conv_kernel_runs(device: torch.device) -> None:
@@ -289,6 +316,9 @@ def run(ctx):
     apply_nemotron_h_patches()
     device = ctx.device
     checks: dict[str, bool] = {}
+    record_check(
+        checks, "the_warm_up_leaves_no_kernel_to_compile", lambda: test_the_warm_up_leaves_no_kernel_to_compile(device)
+    )
     record_check(checks, "the_conv_kernel_runs", lambda: test_the_conv_kernel_runs(device))
     for name, lengths in _DOCUMENTS.items():
         record_check(
