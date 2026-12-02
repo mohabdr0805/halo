@@ -17,6 +17,7 @@ import transformers.models.radio.modeling_radio as radio_modeling
 from torch import nn
 
 from halo.kernels.gated_group_norm import gated_group_rms_norm
+from halo.kernels.ssd_inter import ssd_inter
 from halo.kernels.ssd_intra import ssd_intra
 from halo.models.attention.tensor_memo import TensorMemo
 from halo.models.gradient_checkpointing import patch_layer_forward
@@ -72,6 +73,15 @@ def _intra_kernel_fits(x: torch.Tensor, heads_per_group: int) -> bool:
     return x.is_cuda and chunk % 32 == 0 and head_dim >= 16 and powers_of_two
 
 
+def _inter_kernel_fits(x: torch.Tensor, state_size: int) -> bool:
+    """The inter-chunk kernels (:mod:`halo.kernels.ssd_inter`) past the intra-chunk ones, for chunks and a state of
+    whole 64-wide slices, a power-of-two state, and a state per head of whole 1024-element blocks; the einsum chain
+    otherwise."""
+    chunk, head_dim = x.shape[2], x.shape[4]
+    power_of_two = state_size & (state_size - 1) == 0
+    return chunk % 64 == 0 and state_size >= 64 and power_of_two and (head_dim * state_size) % 1024 == 0
+
+
 def _grouped_chunk_scan(
     hidden_states, dt, A, B, C, chunk_size, D, dt_bias, initial_states, dt_softplus, dt_limit, chunk_owner=None
 ):
@@ -97,7 +107,12 @@ def _grouped_chunk_scan(
         for tensor in (hidden_states * dt[..., None], A.to(hidden_states.dtype) * dt, B.float(), C.float())
     )
     chunks = x.shape[1]
-    y_diag = ssd_intra(x, A, B, C) if _intra_kernel_fits(x, heads_per_group) else None
+    kernels = _intra_kernel_fits(x, heads_per_group)
+    y_diag = ssd_intra(x, A, B, C) if kernels else None
+    if kernels and initial_states is None and _inter_kernel_fits(x, state_size):
+        y_off, final_state = ssd_inter(x, A, B, C, chunk_owner)
+        output = (y_diag + y_off).reshape(batch, -1, heads, head_dim) + residual
+        return (output[:, :length] if pad_size > 0 else output), final_state
     A = A.permute(0, 3, 1, 2)
     A_cumsum = torch.cumsum(A, dim=-1)
 

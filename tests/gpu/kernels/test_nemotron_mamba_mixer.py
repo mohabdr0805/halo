@@ -8,6 +8,7 @@ import statistics
 import time
 
 import torch
+import torch.nn.functional as F
 from torch.utils.checkpoint import checkpoint
 from transformers import NemotronHConfig
 from transformers.models.nemotron_h import modeling_nemotron_h as nemotron_modeling
@@ -129,8 +130,37 @@ def test_upstreams_scan_refuses_the_marker(device: torch.device, stock_scan, sto
         nemotron_modeling.mamba2_split_conv1d_scan_combined = patched_fused
 
 
+def _upstreams_scan_at_fp64(hidden_states, dt, A, B, C, chunk_size, D, dt_bias, dt_softplus, dt_limit, **_kwargs):
+    """Upstream's ``mamba2_chunk_scan`` without its casts to fp32: the reference both scans are measured against."""
+    batch, length, heads, _ = hidden_states.shape
+    dt = dt + dt_bias
+    dt = torch.clamp(F.softplus(dt) if dt_softplus else dt, min=dt_limit[0], max=dt_limit[1])
+    B, C = (tensor.repeat_interleave(heads // B.shape[2], dim=2) for tensor in (B, C))
+    pad = (chunk_size - length % chunk_size) % chunk_size
+    residual = D[..., None] * nemotron_modeling.pad_tensor_by_size(hidden_states, pad)
+    x, A, B, C = (
+        nemotron_modeling.reshape_into_chunks(tensor, pad, chunk_size)
+        for tensor in (hidden_states * dt[..., None], A * dt, B, C)
+    )
+    A = A.permute(0, 3, 1, 2)
+    A_cumsum = torch.cumsum(A, dim=-1)
+    M = torch.einsum("bclhn,bcshn->bclsh", C, B) * torch.exp(nemotron_modeling.segment_sum(A)).permute(0, 2, 3, 4, 1)
+    y_diag = torch.einsum("bclsh,bcshp->bclhp", M, x)
+    decay = torch.exp(A_cumsum[:, :, :, -1:] - A_cumsum).permute(0, 2, 3, 1)[..., None]
+    states = torch.einsum("bclhn,bclhp->bchpn", B * decay, x)
+    states = torch.cat([torch.zeros_like(states[:, :1]), states], dim=1)
+    decay_chunk = torch.exp(nemotron_modeling.segment_sum(F.pad(A_cumsum[:, :, :, -1], (1, 0)))).transpose(1, 3)
+    states = torch.einsum("bzch,bzhpn->bchpn", decay_chunk, states)[:, :-1]
+    y_off = torch.einsum("bclhn,bchpn->bclhp", C, states) * torch.exp(A_cumsum).permute(0, 2, 3, 1)[..., None]
+    output = (y_diag + y_off).reshape(batch, -1, heads, x.shape[-1]) + residual
+    return output[:, :length]
+
+
 def test_the_grouped_body_equals_upstreams(device: torch.device, stock_scan) -> None:
-    """On the kernel's fp32 path, where the CPU suite cannot reach a GEMM: output and gradients."""
+    """On the kernel's fp32 path, where the CPU suite cannot reach a GEMM: output and gradients, against upstream's
+    math at fp64. The block's random weights take a chunk's cumulative decay to -2.6e5, where an fp32 cumulative sum
+    resolves 0.03; upstream's fp32 scan sums it in fp32, the kernels in fp64. So each scan is held to the larger of
+    the fp32 floor and 1.5x upstream's own error."""
     block = _block(device)
     captured: dict[str, torch.Tensor] = {}
     scan = nemotron_modeling.mamba2_chunk_scan
@@ -148,16 +178,23 @@ def test_the_grouped_body_equals_upstreams(device: torch.device, stock_scan) -> 
         nemotron_modeling.mamba2_chunk_scan = scan
     A, kwargs = captured.pop("arguments")
     results = []
-    for function in (stock_scan, nemotron_h._document_chunk_scan):
-        # At fp32, where a leaf's stored gradient keeps what the body computed.
-        inputs = {key: value.float().requires_grad_(True) for key, value in captured.items()}
-        output = function(**inputs, A=A, **kwargs)
-        output.float().pow(2).sum().backward()
+    for function, dtype in (
+        (stock_scan, torch.float32),
+        (nemotron_h._document_chunk_scan, torch.float32),
+        (_upstreams_scan_at_fp64, torch.float64),
+    ):
+        # A leaf's stored gradient keeps what the body computed.
+        inputs = {key: value.to(dtype).requires_grad_(True) for key, value in captured.items()}
+        arguments = {key: value.to(dtype) if torch.is_tensor(value) else value for key, value in kwargs.items()}
+        output = function(**inputs, A=A.to(dtype), **arguments)
+        output.to(dtype).pow(2).sum().backward()
         results.append((output.detach(), {key: value.grad for key, value in inputs.items()}))
-    (upstream, upstream_grads), (ours, grads) = results
-    assert max_abs_rel_err(ours, upstream) <= _FP32_SCAN
-    for key, upstream_grad in upstream_grads.items():
-        assert fro_rel_err(grads[key], upstream_grad) <= _FP32_SCAN, key
+    (upstream, upstream_grads), (ours, grads), (reference, reference_grads) = results
+    bar = max(_FP32_SCAN, 1.5 * max_abs_rel_err(upstream, reference))
+    assert max_abs_rel_err(ours, reference) <= bar
+    for key, reference_grad in reference_grads.items():
+        bar = max(_FP32_SCAN, 1.5 * fro_rel_err(upstream_grads[key], reference_grad))
+        assert fro_rel_err(grads[key], reference_grad) <= bar, key
 
 
 def test_the_gated_norm_kernel_equals_upstreams(device: torch.device) -> None:
