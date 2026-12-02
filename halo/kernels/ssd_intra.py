@@ -123,14 +123,13 @@ def _launch(kernel, grid_mid: int, *tensors, x, acum, G, hpg):
 
 class _SSDIntra(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, x: torch.Tensor, a: torch.Tensor, G: torch.Tensor) -> torch.Tensor:
+    def forward(ctx, x: torch.Tensor, a: torch.Tensor, acum: torch.Tensor, G: torch.Tensor) -> torch.Tensor:
         batch, chunks, length, heads, head_dim = x.shape
         groups = G.shape[2]
         hpg = heads // groups
         if length % _BL or heads % groups or hpg & (hpg - 1) or G.shape != (batch, chunks, groups, length, length):
             raise ValueError(f"x {tuple(x.shape)} a {tuple(a.shape)} G {tuple(G.shape)}")
         x, G = x.contiguous(), G.contiguous()
-        acum = torch.cumsum(a.double(), dim=2).contiguous()
         y = torch.empty_like(x)
         _launch(_fwd_kernel, heads, x, acum, G, y, x=x, acum=acum, G=G, hpg=hpg)
         ctx.save_for_backward(x, acum, G)
@@ -151,13 +150,20 @@ class _SSDIntra(torch.autograd.Function):
             x.stride(1), x.stride(2), x.stride(3), acum.stride(1), acum.stride(2), G.stride(1), G.stride(2),
             L=length, P=x.shape[-1], BL=_BL, HPG=hpg, PREC=_PREC, num_warps=_DGDA_WARPS, num_stages=_DGDA_STAGES,
         )  # fmt: skip
-        return dx, part.sum(1).view(acum.shape), dG
+        return dx, part.sum(1).view(acum.shape), None, dG
 
 
-def ssd_intra(x: torch.Tensor, a: torch.Tensor, B: torch.Tensor, C: torch.Tensor) -> torch.Tensor:
-    """``x [b, c, l, h, p]`` (dt applied), ``a [b, c, l, h]`` (A * dt), ``B`` and ``C [b, c, l, g, n]``, fp32: the
-    intra-chunk output ``[b, c, l, h, p]`` of upstream's ``einsum(C B^T * exp(segment_sum(A)), x)``. ``G`` stays a
-    cuBLAS product, so its gradient reaches ``B`` and ``C`` through autograd. The cumulative decay is taken in fp64,
-    so a segment ``A_cum[l] - A_cum[s]`` is exact to fp32 however long the prefix."""
+def cumulative_decay(a: torch.Tensor) -> torch.Tensor:
+    """The fp64 running sum of ``a [b, c, l, h]`` along each chunk, which the scan's kernels take beside ``a``; its
+    gradient goes through ``a``."""
+    return torch.cumsum(a.detach().double(), dim=2)
+
+
+def ssd_intra(x: torch.Tensor, a: torch.Tensor, acum: torch.Tensor, B: torch.Tensor, C: torch.Tensor) -> torch.Tensor:
+    """``x [b, c, l, h, p]`` (dt applied), ``a [b, c, l, h]`` (A * dt), its :func:`cumulative_decay`, ``B`` and
+    ``C [b, c, l, g, n]``, fp32: the intra-chunk output ``[b, c, l, h, p]`` of upstream's
+    ``einsum(C B^T * exp(segment_sum(A)), x)``. ``G`` stays a cuBLAS product, so its gradient reaches ``B`` and ``C``
+    through autograd. The cumulative decay is in fp64, so a segment ``A_cum[l] - A_cum[s]`` is exact to fp32 however
+    long the prefix."""
     G = torch.matmul(C.permute(0, 1, 3, 2, 4), B.permute(0, 1, 3, 4, 2))  # [b, c, g, l, s]
-    return _SSDIntra.apply(x, a, G)
+    return _SSDIntra.apply(x, a, acum, G)

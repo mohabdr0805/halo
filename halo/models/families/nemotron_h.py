@@ -18,7 +18,7 @@ from torch import nn
 
 from halo.kernels.gated_group_norm import gated_group_rms_norm
 from halo.kernels.ssd_inter import ssd_inter
-from halo.kernels.ssd_intra import ssd_intra
+from halo.kernels.ssd_intra import cumulative_decay, ssd_intra
 from halo.models.attention.tensor_memo import TensorMemo
 from halo.models.gradient_checkpointing import patch_layer_forward
 from halo.models.kernel_warmups import register_kernel_warmup
@@ -114,10 +114,11 @@ def _grouped_chunk_scan(
     )
     chunks = x.shape[1]
     kernels = _intra_kernel_fits(x, heads_per_group)
-    y_diag = ssd_intra(x, A, B, C) if kernels else None
+    acum = cumulative_decay(A) if kernels else None
+    y_diag = ssd_intra(x, A, acum, B, C) if kernels else None
     if kernels and initial_states is None and _inter_kernel_fits(x, state_size):
-        y_off, final_state = ssd_inter(x, A, B, C, chunk_owner)
-        output = (y_diag + y_off).reshape(batch, -1, heads, head_dim) + residual
+        y, final_state = ssd_inter(x, A, acum, B, C, y_diag, chunk_owner)
+        output = y.reshape(batch, -1, heads, head_dim) + residual
         return (output[:, :length] if pad_size > 0 else output), final_state
     A = A.permute(0, 3, 1, 2)
     A_cumsum = torch.cumsum(A, dim=-1)
@@ -299,10 +300,11 @@ def _warm_mixer_kernels(
     B, C = leaf(1, 2, chunk, groups, state), leaf(1, 2, chunk, groups, state)
     outputs = []
     if _intra_kernel_fits(x, heads // groups):
-        outputs.append(ssd_intra(x, a, B, C))
+        acum = cumulative_decay(a)
+        outputs.append(ssd_intra(x, a, acum, B, C))
         if _inter_kernel_fits(x, state):
             owner = torch.arange(2, device=device)
-            outputs += [ssd_inter(x, a, B, C, chunk_owner)[0] for chunk_owner in (None, owner)]
+            outputs += [ssd_inter(x, a, acum, B, C, outputs[0], chunk_owner)[0] for chunk_owner in (None, owner)]
     if gate_dtype in (torch.float32, torch.bfloat16, torch.float16):
         features = heads * head_dim
         scan_output, gate = leaf(2 * chunk, features), leaf(2 * chunk, features, dtype=gate_dtype)

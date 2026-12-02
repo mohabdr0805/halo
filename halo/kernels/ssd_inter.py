@@ -64,11 +64,11 @@ def _pass_fwd(
 
 @triton.jit(do_not_specialize=["chunks"])
 def _out_fwd(
-    c_ptr, acum_ptr, hin_ptr, y_ptr, chunks,
+    c_ptr, acum_ptr, hin_ptr, ydiag_ptr, y_ptr, chunks,
     L: tl.constexpr, H: tl.constexpr, G: tl.constexpr, P: tl.constexpr, N: tl.constexpr, BL: tl.constexpr,
     PREC: tl.constexpr,
 ):  # fmt: skip
-    # y[l, p] = exp(a[l]) sum_n C[l, n] hin[p, n]
+    # y[l, p] = y_diag[l, p] + exp(a[l]) sum_n C[l, n] hin[p, n]
     bc = tl.program_id(0).to(tl.int64)
     h = tl.program_id(1)
     rl = tl.program_id(2) * BL + tl.arange(0, BL)
@@ -82,7 +82,8 @@ def _out_fwd(
         hk = tl.load(hin + rp[:, None] * N + rk[None, :])
         ck = tl.load(c_ptr + ((bc * L + rl[None, :]) * G + g) * N + rk[:, None])
         yt += tl.dot(hk, ck, input_precision=PREC)
-    tl.store(y_ptr + ((bc * L + rl[None, :]) * H + h) * P + rp[:, None], yt * e[None, :])
+    offs = ((bc * L + rl[None, :]) * H + h) * P + rp[:, None]
+    tl.store(y_ptr + offs, tl.load(ydiag_ptr + offs) + yt * e[None, :])
 
 
 @triton.jit
@@ -208,14 +209,13 @@ def _state_bwd_db(
 
 class _SSDInter(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, x, a, B, C, owner):
+    def forward(ctx, x, a, acum, B, C, y_diag, owner):
         batch, chunks, length, heads, head_dim = x.shape
         groups, state = B.shape[3:]
         pn = head_dim * state
         if length % _OUT_BL or state % _OUT_BL or heads % groups or pn % _BLK or (owner is not None and batch != 1):
             raise ValueError(f"x {tuple(x.shape)} a {tuple(a.shape)} B {tuple(B.shape)}")
-        x, B, C = x.contiguous(), B.contiguous(), C.contiguous()
-        acum = torch.cumsum(a.double(), dim=2).contiguous()
+        x, B, C, y_diag = x.contiguous(), B.contiguous(), C.contiguous(), y_diag.contiguous()
         dims = {"L": length, "H": heads, "G": groups, "P": head_dim, "N": state, "BL": _BL, "PREC": _PREC}
         s = torch.empty(batch, chunks, heads, head_dim, state, device=x.device, dtype=torch.float32)
         _state_fwd[(batch * chunks, heads)](x, acum, B, s, **dims, num_warps=_WARPS)
@@ -228,7 +228,7 @@ class _SSDInter(torch.autograd.Function):
         y = torch.empty_like(x)
         out = dims | {"BL": _OUT_BL}
         _out_fwd[(batch * chunks, heads, length // _OUT_BL)](
-            C, acum, hin, y, chunks, **out, num_warps=_OUT_WARPS, num_stages=_OUT_STAGES
+            C, acum, hin, y_diag, y, chunks, **out, num_warps=_OUT_WARPS, num_stages=_OUT_STAGES
         )
         ctx.save_for_backward(x, acum, B, C, hin, owner)
         final = hin[:, -1].clone()
@@ -271,17 +271,24 @@ class _SSDInter(torch.autograd.Function):
         # passing's. So d/da[k] = sum_{l >= k} r[l] + sum_{l < k} w[l] + the passing's: the two sums of w that the
         # suffix form subtracts cancel, so the prefix is shifted, never taken as cumsum(w) - w.
         da = dacum.flip(2).cumsum(2).flip(2) + F.pad(w.cumsum(2)[:, :, :-1], (0, 0, 1, 0))
-        return dx, da + dlast.sum(-1)[:, :, None], dB, dC, None
+        return dx, da + dlast.sum(-1)[:, :, None], None, dB, dC, dy, None
 
 
 def ssd_inter(
-    x: torch.Tensor, a: torch.Tensor, B: torch.Tensor, C: torch.Tensor, chunk_owner: torch.Tensor | None = None
+    x: torch.Tensor,
+    a: torch.Tensor,
+    acum: torch.Tensor,
+    B: torch.Tensor,
+    C: torch.Tensor,
+    y_diag: torch.Tensor,
+    chunk_owner: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """``x [b, c, l, h, p]`` (dt applied), ``a [b, c, l, h]`` (A * dt), ``B`` and ``C [b, c, l, g, n]``, fp32, from a
-    zero state: the inter-chunk output ``[b, c, l, h, p]`` of upstream's chunk scan and the final state
-    ``[b, h, p, n]`` (no gradient). ``chunk_owner [c]``, for a row of one, names each chunk's document. Each chunk's
-    state is ``S[c] = sum_l exp(A_cum[c, -1] - A_cum[c, l]) x[c, l]^T B[c, l]``, the state entering each chunk
+    """``x [b, c, l, h, p]`` (dt applied), ``a [b, c, l, h]`` (A * dt), its ``cumulative_decay``, ``B`` and
+    ``C [b, c, l, g, n]``, fp32, from a zero state: the inter-chunk output of upstream's chunk scan, added to the
+    intra-chunk one ``y_diag [b, c, l, h, p]``, and the final state ``[b, h, p, n]`` (no gradient). ``chunk_owner
+    [c]``, for a row of one, names each chunk's document. Each chunk's state is
+    ``S[c] = sum_l exp(A_cum[c, -1] - A_cum[c, l]) x[c, l]^T B[c, l]``, the state entering each chunk
     ``H[c + 1] = exp(A_cum[c, -1]) H[c] + S[c]``, and its read-out ``y[c, l] = exp(A_cum[c, l]) C[c, l] H[c]^T``.
     Upstream joins the chunks with a ``[chunks, chunks]`` decay product per head, quadratic in the chunks, and its
     einsums copy their permuted operands."""
-    return _SSDInter.apply(x, a, B, C, chunk_owner)
+    return _SSDInter.apply(x, a, acum, B, C, y_diag, chunk_owner)
