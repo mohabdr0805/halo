@@ -1,5 +1,7 @@
 # Fused SSD scan for Nemotron-H
 
+> I wrote this note on the base commit, before the kernels, and I kept it as it was. What I built is in `competition/SUBMISSION.md`, and two things changed on the way : the cumulative decay is in fp64, because fp32 loses digits in the differences, and the work didn't stop at the scan (the recompute, the loss and the optimizer). The timings are from `competition/bench/layer_ablation.py`, the output is beside it.
+
 A Triton kernel for the Mamba-2 chunked scan of Nemotron 3.5 Lightning, forward and backward, in place of the einsum chain in `_grouped_chunk_scan` (`halo/models/families/nemotron_h.py`). Track opt-nemotron, category sft-step-time, row `nemotron-3.5-lightning-sft-ep8`.
 
 ## Why
