@@ -127,6 +127,16 @@ def _resolve_router_logits_flag(model: nn.Module, explicit: bool | None, router_
     return True if requested else None
 
 
+# Liger cuts a row into about vocab / hidden chunks whatever its length, and each one reads and writes the head's whole
+# gradient. A row under this many tokens takes up to eight times its logits budget, so fewer chunks; a longer row keeps
+# Liger's own budget and memory.
+_LOSS_BUDGET_TOKENS = 65_536
+
+
+def _loss_chunk_budget(tokens: int) -> int:
+    return min(8, max(1, _LOSS_BUDGET_TOKENS // max(1, tokens)))
+
+
 def _fused_causal_lm_loss(
     model: nn.Module, transform, hidden_states: torch.Tensor, labels, shift_labels, kwargs: dict
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
@@ -151,6 +161,7 @@ def _fused_causal_lm_loss(
         shift_labels=shift_labels,
         # Off the head, as a composite wrapper's `config.hidden_size` is the wrapper's.
         hidden_size=model.lm_head.weight.shape[-1],
+        chunk_mem_const=_loss_chunk_budget(fused_hidden_states.shape[:-1].numel()),
         **kwargs,
     )
     loss, _, token_accuracy, _ = unpack_cross_entropy_result(result)
