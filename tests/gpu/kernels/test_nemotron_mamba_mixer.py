@@ -3,9 +3,11 @@
 here: the load's warm-up leaves no kernel to compile, documents equal themselves alone, each GC mode equals no GC, the
 grouped body and the gated norm kernel equal upstream's, and the recompute stays under its per-token memory bar."""
 
+import contextlib
 import functools
 import statistics
 import time
+from collections.abc import Iterator
 
 import torch
 import torch.nn.functional as F
@@ -16,6 +18,7 @@ from transformers.models.nemotron_h import modeling_nemotron_h as nemotron_model
 from halo.kernels import gated_group_norm, ssd_inter, ssd_intra
 from halo.models.families import nemotron_h
 from halo.models.families.nemotron_h import apply_nemotron_h_patches, warm_nemotron_h_kernels
+from halo.models.gradient_checkpointing import scoped_checkpoint_func
 from tests.common.harness import gpu_test_main, record_check
 from tests.common.models import NEMOTRON_H_RELEASE_TEXT_CONFIG
 from tests.common.numerics import fro_rel_err, max_abs_rel_err
@@ -343,19 +346,20 @@ def test_the_gated_norm_kernel_equals_upstreams(device: torch.device) -> None:
     assert "_GatedGroupRMSNormBackward" in _graph_names(block(_hidden(2048, device)))
 
 
-def _checkpointed(block, use_reentrant: bool | None):
-    """The layer's own checkpoint path, as a trainer enables it."""
+def _checkpointed(block, use_reentrant: bool | None, scoped: bool = True):
+    """The layer's own checkpoint path, as a trainer enables it: under Halo's recompute scopes."""
     block.gradient_checkpointing = use_reentrant is not None
     if use_reentrant is not None:
-        block._gradient_checkpointing_func = functools.partial(checkpoint, use_reentrant=use_reentrant)
+        run = functools.partial(checkpoint, use_reentrant=use_reentrant)
+        block._gradient_checkpointing_func = scoped_checkpoint_func(run) if scoped else run
     return block
 
 
 def _loss_and_grads(
-    block, hidden, use_reentrant: bool | None, **kwargs
+    block, hidden, use_reentrant: bool | None, scoped: bool = True, **kwargs
 ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
     block.zero_grad(set_to_none=True)
-    loss = _checkpointed(block, use_reentrant)(hidden, **kwargs).float().pow(2).mean()
+    loss = _checkpointed(block, use_reentrant, scoped)(hidden, **kwargs).float().pow(2).mean()
     loss.backward()
     return loss.detach(), {name: param.grad.clone() for name, param in block.named_parameters()}
 
@@ -372,6 +376,56 @@ def test_every_gc_mode_equals_no_gc(
     assert loss.isfinite() and max_abs_rel_err(loss, plain_loss) <= _GC_GRAD_REL
     for name, plain in plain_grads.items():
         assert fro_rel_err(grads[name], plain) <= _GC_GRAD_REL, name
+
+
+@contextlib.contextmanager
+def _seen_replays(share: float) -> Iterator[list[bool]]:
+    """Whether each scan replayed its output, with the replay allowed ``share`` of the device."""
+    replays, stock, stock_share = [], nemotron_h.ssd_inter, nemotron_h._REPLAY_SHARE
+
+    def ssd_inter(*args):
+        replays.append(args[-1] is not None)
+        return stock(*args)
+
+    nemotron_h.ssd_inter, nemotron_h._REPLAY_SHARE = ssd_inter, share
+    try:
+        yield replays
+    finally:
+        nemotron_h.ssd_inter, nemotron_h._REPLAY_SHARE = stock, stock_share
+
+
+def test_the_replay_keeps_to_its_bounds(device: torch.device) -> None:
+    """A row below ``MIN_TOKENS``, and a tower whose scan outputs pass their share of the device, replay nothing."""
+    block = _block(device)
+    for tokens, share, expected in ((2048, 1.0, False), (_ROW_TOKENS, 0.0, False), (_ROW_TOKENS, 1.0, True)):
+        with _seen_replays(share) as replays:
+            _loss_and_grads(block, _hidden(tokens, device).requires_grad_(True), True)
+        assert replays == [False, expected], (tokens, share, replays)
+    total = torch.cuda.get_device_properties(device).total_memory
+    release, layers = NEMOTRON_H_RELEASE_TEXT_CONFIG, block.mixer.mamba_layers
+    assert layers == release["layers_block_type"].count("mamba"), layers
+    kept = layers * _ROW_TOKENS * release["mamba_num_heads"] * release["mamba_head_dim"] * 4
+    for share, expected in ((1.01 * kept / total, True), (0.99 * kept / total, False)):
+        with _seen_replays(share) as replays:
+            _loss_and_grads(block, _hidden(_ROW_TOKENS, device).requires_grad_(True), True)
+        assert replays == [False, expected], (share, replays)
+
+
+def test_the_replayed_recompute_changes_no_gradient(device: torch.device, lengths: tuple[int, ...] | None) -> None:
+    """Under a scope the recompute replays the scan's output and skips ``out_proj``'s value, and every gradient is the
+    whole recompute's bit for bit, the conv's aside, as its kernel does not repeat its own."""
+    block = _block(device)
+    tokens = _ROW_TOKENS if lengths is None else sum(lengths)
+    hidden = _hidden(tokens, device).requires_grad_(True)
+    kwargs = {} if lengths is None else {"seq_idx": _seq_idx(lengths, device)}
+    with _seen_replays(1.0) as replays:
+        loss, grads = _loss_and_grads(block, hidden, True, **kwargs)
+        assert replays == [False, True], replays
+        whole_loss, whole_grads = _loss_and_grads(block, hidden, True, scoped=False, **kwargs)
+        assert replays == [False, True, False, False], replays
+    assert torch.equal(loss, whole_loss)
+    moved = [name for name, grad in grads.items() if not torch.equal(grad, whole_grads[name])]
+    assert set(moved) <= {"mixer.conv1d.weight", "mixer.conv1d.bias"}, moved
 
 
 def test_the_recompute_stays_under_its_bar(device: torch.device, tokens: int) -> None:
@@ -455,6 +509,17 @@ def run(ctx):
                 f"every_gc_mode_equals_no_gc[reentrant={use_reentrant}-{name}]",
                 functools.partial(test_every_gc_mode_equals_no_gc, device, use_reentrant, lengths),
             )
+    for name, lengths in (("whole_row", None), *_DOCUMENTS.items()):
+        record_check(
+            checks,
+            f"the_replayed_recompute_changes_no_gradient[{name}]",
+            functools.partial(test_the_replayed_recompute_changes_no_gradient, device, lengths),
+        )
+    record_check(
+        checks,
+        "the_replay_keeps_to_its_bounds",
+        functools.partial(test_the_replay_keeps_to_its_bounds, device),
+    )
     for tokens in (_ROW_TOKENS, _LONG_ROW_TOKENS):
         record_check(
             checks,
