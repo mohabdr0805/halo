@@ -333,14 +333,15 @@ def _patch_gated_norm() -> None:
     patch_layer_forward(norm_cls, forward)
 
 
-def _last_projections(mixer: nn.Module) -> tuple[nn.Module | None, ...]:
-    """Every projection that feeds the block's output alone: a Mamba, attention or MoE mixer's, EP-wrapped or not."""
+def _last_projections(mixer: nn.Module) -> tuple[tuple[nn.Module | None, ...], ...]:
+    """The path to every projection that feeds the block's output alone: a Mamba, attention or MoE mixer's, EP-wrapped
+    or not."""
     shared = getattr(mixer, "shared_experts", None)
     return (
-        getattr(mixer, "out_proj", None),
-        getattr(mixer, "o_proj", None),
-        getattr(shared, "down_proj", None),
-        getattr(mixer, "fc2_latent_proj", None),
+        (mixer, getattr(mixer, "out_proj", None)),
+        (mixer, getattr(mixer, "o_proj", None)),
+        (mixer, shared, getattr(shared, "down_proj", None)),
+        (mixer, getattr(mixer, "fc2_latent_proj", None)),
     )
 
 

@@ -79,8 +79,8 @@ def _dgda_kernel(
     L: tl.constexpr, P: tl.constexpr, BL: tl.constexpr, HPG: tl.constexpr, PREC: tl.constexpr,
 ):  # fmt: skip
     # dG and the decay's gradient from one product per head: D = decay * <dy[l], x[s]>, dG = sum over the group's heads
-    # of D, Q = D * G. d/da[k] = sum over l >= k > s of Q[l, s]: this program's rows l give part[lb, k], summed on the
-    # host. Walking s in order, each head's carry holds sum_{s' < s} Q; the G tile loads once for the group.
+    # of D, Q = D * G. d/da[k] = sum over l >= k > s of Q[l, s]: this program's rows l give part[lb, k], summed by the
+    # caller. Walking s in order, each head's carry holds sum_{s' < s} Q; the G tile loads once for the group.
     bc = tl.program_id(0).to(tl.int64)
     g = tl.program_id(1)
     lb = tl.program_id(2)

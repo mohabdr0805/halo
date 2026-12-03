@@ -10,6 +10,7 @@ from collections.abc import Iterable, Iterator
 import torch
 import torch.nn.functional as F
 from torch import nn
+from torch.nn.modules import module as torch_module
 
 from halo.models.gradient_checkpointing import active_recompute_scope
 
@@ -50,21 +51,23 @@ def _unread_linear(linear: nn.Linear, x: torch.Tensor) -> torch.Tensor:
     return _UnreadLinear.apply(x, weight)
 
 
-def _skippable(linear: nn.Module | None) -> bool:
-    if type(linear) is not nn.Linear or linear.bias is not None:
+def _skippable(path: tuple[nn.Module | None, ...]) -> bool:
+    """A forward hook reads the value, on the projection or on a module around it."""
+    linear = path[-1]
+    if type(linear) is not nn.Linear or linear.bias is not None or "forward" in vars(linear):
         return False
-    return "forward" not in vars(linear) and not linear._forward_hooks  # a hook reads the value
+    return not torch_module._global_forward_hooks and not any(module._forward_hooks for module in path)
 
 
 @contextlib.contextmanager
-def unread_projections(layer: nn.Module, projections: Iterable[nn.Module | None]) -> Iterator[None]:
-    """In ``layer``'s own reentrant recompute, ``projections`` compute no value. Each has to feed ``layer``'s output and
-    nothing else, through adds and views. A projection with a bias, an adapter, a forward hook or a forward of its own
-    runs whole."""
+def unread_projections(layer: nn.Module, projections: Iterable[tuple[nn.Module | None, ...]]) -> Iterator[None]:
+    """In ``layer``'s own reentrant recompute, ``projections`` compute no value. Each is the modules from ``layer`` down
+    to it, and has to feed ``layer``'s output and nothing else, through adds and views. A projection with a bias, an
+    adapter, a forward of its own, or a forward hook on its path runs whole."""
     scope = active_recompute_scope()
     skipped = []
     if scope is not None and scope.is_reentrant_recompute and layer.gradient_checkpointing and layer.training:
-        skipped = [linear for linear in projections if _skippable(linear)]
+        skipped = [path[-1] for path in projections if _skippable(path)]
     for linear in skipped:
         linear.forward = functools.partial(_unread_linear, linear)
     try:

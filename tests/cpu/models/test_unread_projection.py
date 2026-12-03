@@ -125,17 +125,30 @@ def test_a_replaced_projection_runs_whole(skips):
         assert torch.equal(value, replaced[name]), name
 
 
-def test_a_hooked_projection_runs_whole(skips):
+@pytest.mark.parametrize(
+    ("kind", "path", "kept"),
+    [("mamba", "mixer.out_proj", 0), ("mamba", "mixer", 0), ("moe", "mixer", 0), ("moe", "mixer.shared_experts", 1)],
+)
+def test_a_projection_under_a_hook_runs_whole(kind, path, kept, skips):
     """A forward hook reads the output, so it sees the same values in both passes and its gradient stays."""
 
     def hooked(block):
-        block.mixer.out_proj.register_forward_hook(lambda module, args, output: output.square())
+        block.get_submodule(path).register_forward_hook(lambda module, args, output: output.square())
 
-    whole = _grads("mamba", torch.float32, scoped=False, prepare=hooked)
-    skipped = _grads("mamba", torch.float32, scoped=True, prepare=hooked)
-    assert not skips
+    whole = _grads(kind, torch.float32, scoped=False, prepare=hooked)
+    skipped = _grads(kind, torch.float32, scoped=True, prepare=hooked)
+    assert len(skips) == kept
     for name, value in whole.items():
         assert torch.equal(value, skipped[name]), name
+
+
+def test_a_global_hook_skips_nothing(skips):
+    handle = nn.modules.module.register_module_forward_hook(lambda module, args, output: None)
+    try:
+        _grads("moe", torch.float32, scoped=True)
+    finally:
+        handle.remove()
+    assert not skips
 
 
 if __name__ == "__main__":
