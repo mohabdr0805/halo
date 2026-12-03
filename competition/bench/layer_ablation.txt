@@ -1,28 +1,39 @@
 # H200 (HF Jobs), one container, 2026-12-03, medians of 15 passes, 3 rounds (min to max of the rounds).
-  1024 einsum scan             6.52 ms (6.26 to 6.71)
-  1024 + scan kernels          4.94 ms (4.92 to 4.98)
-  1024 + gated norm            4.94 ms (4.74 to 5.10)
-  1024 + unread projection     4.93 ms (4.83 to 5.31)
-  1024 + scan replay           4.79 ms (4.75 to 4.82)
-  1024 fused loss, chunk_mem_const 1:   31.57 ms
-  1024 fused loss, chunk_mem_const 8:    5.07 ms
-  8192 einsum scan            27.05 ms (27.05 to 27.06)
-  8192 + scan kernels         15.76 ms (15.70 to 15.76)
-  8192 + gated norm           13.52 ms (13.50 to 13.56)
-  8192 + unread projection    13.29 ms (13.28 to 13.33)
-  8192 + scan replay          12.63 ms (12.63 to 12.64)
-  8192 fused loss, chunk_mem_const 1:   38.75 ms
-  8192 fused loss, chunk_mem_const 8:   28.23 ms
- 16384 einsum scan            53.59 ms (53.58 to 53.60)
- 16384 + scan kernels         30.03 ms (30.02 to 30.03)
- 16384 + gated norm           25.78 ms (25.77 to 25.80)
- 16384 + unread projection    25.37 ms (25.33 to 25.37)
- 16384 + scan replay          24.07 ms (24.06 to 24.11)
- 16384 fused loss, chunk_mem_const 1:   65.54 ms
- 16384 fused loss, chunk_mem_const 4:   57.80 ms
+  1024 einsum scan             7.10 ms (6.85 to 7.11)
+  1024 + scan kernels          5.26 ms (5.24 to 5.85)
+  1024 + gated norm            5.03 ms (5.01 to 5.04)
+  1024 + unread projection     5.06 ms (5.03 to 5.07)
+  1024 + scan replay           5.03 ms (5.03 to 5.06)
+  1024 + scan ends             5.04 ms (5.03 to 5.08)
+  1024 fused loss, chunk_mem_const 1:   31.37 ms
+  1024 fused loss, chunk_mem_const 8:    5.13 ms
+  8192 einsum scan            27.16 ms (27.15 to 27.18)
+  8192 + scan kernels         15.63 ms (15.62 to 15.64)
+  8192 + gated norm           13.16 ms (13.16 to 13.18)
+  8192 + unread projection    12.96 ms (12.93 to 12.96)
+  8192 + scan replay          12.32 ms (12.30 to 12.34)
+  8192 + scan ends            10.92 ms (10.91 to 10.92)
+  8192 fused loss, chunk_mem_const 1:   38.40 ms
+  8192 fused loss, chunk_mem_const 8:   28.20 ms
+ 16384 einsum scan            53.78 ms (53.77 to 53.79)
+ 16384 + scan kernels         29.80 ms (29.80 to 29.82)
+ 16384 + gated norm           25.07 ms (25.06 to 25.08)
+ 16384 + unread projection    24.62 ms (24.62 to 24.63)
+ 16384 + scan replay          23.41 ms (23.40 to 23.41)
+ 16384 + scan ends            20.68 ms (20.68 to 20.74)
+ 16384 fused loss, chunk_mem_const 1:   65.28 ms
+ 16384 fused loss, chunk_mem_const 4:   57.89 ms
+ 49152 einsum scan           166.71 ms (166.68 to 167.12)
+ 49152 + scan kernels         86.81 ms (86.79 to 86.83)
+ 49152 + gated norm           72.85 ms (72.80 to 72.91)
+ 49152 + unread projection    71.52 ms (71.44 to 71.62)
+ 49152 + scan replay          67.90 ms (67.85 to 67.98)
+ 49152 + scan ends            60.18 ms (60.02 to 60.28)
+ 49152 fused loss, chunk_mem_const 1:  175.85 ms
+ 49152 fused loss, chunk_mem_const 1:  176.35 ms
 
-# The base commit (db5cca3f) and this tree, same layer, another H200 job, two alternating runs each:
-== base 1 1024: wall 7.06 b2b 7.01 peak 632 MiB | 8192: wall 27.31 b2b 27.10 peak 3788 MiB | 16384: wall 54.19 b2b 53.96 peak 7405 MiB
-== fix 1 1024: wall 4.99 b2b 4.93 peak 367 MiB | 8192: wall 12.55 b2b 12.32 peak 1779 MiB | 16384: wall 23.90 b2b 23.67 peak 3391 MiB
-== base 2 1024: wall 6.90 b2b 6.85 peak 632 MiB | 8192: wall 27.32 b2b 27.10 peak 3788 MiB | 16384: wall 54.18 b2b 53.97 peak 7405 MiB
-== fix 2 1024: wall 4.97 b2b 4.93 peak 367 MiB | 8192: wall 12.55 b2b 12.30 peak 1779 MiB | 16384: wall 23.90 b2b 23.65 peak 3391 MiB
+# The base commit (db5cca3f) and this tree, same layer, same job, two alternating runs each:
+== base 1 1024: wall 6.84 b2b 6.86 peak 632 MiB | 8192: wall 27.61 b2b 27.40 peak 3788 MiB | 16384: wall 54.71 b2b 54.51 peak 7405 MiB | 49152: wall 169.74 b2b 169.60 peak 21914 MiB
+== head 1 1024: wall 4.91 b2b 4.89 peak 367 MiB | 8192: wall 10.91 b2b 10.67 peak 1747 MiB | 16384: wall 20.67 b2b 20.44 peak 3327 MiB | 49152: wall 60.03 b2b 59.96 peak 9652 MiB
+== base 2 1024: wall 6.88 b2b 6.84 peak 632 MiB | 8192: wall 27.61 b2b 27.40 peak 3788 MiB | 16384: wall 54.72 b2b 54.50 peak 7405 MiB | 49152: wall 169.93 b2b 169.54 peak 21914 MiB
+== head 2 1024: wall 4.90 b2b 4.89 peak 367 MiB | 8192: wall 10.87 b2b 10.65 peak 1747 MiB | 16384: wall 20.62 b2b 20.42 peak 3327 MiB | 49152: wall 60.24 b2b 59.96 peak 9652 MiB
