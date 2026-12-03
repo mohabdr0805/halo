@@ -88,7 +88,7 @@ def _launch_shape(rows: int, features: int, group: int):
 
 class _GatedGroupRMSNorm(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, x: torch.Tensor, gate: torch.Tensor, weight: torch.Tensor, group: int, eps: float):
+    def forward(ctx, x: torch.Tensor, gate: torch.Tensor, weight: torch.Tensor, group: int, eps: float, out_dtype):
         shape, features = x.shape, x.shape[-1]
         if features % group or gate.shape != shape or weight.shape != (features,):
             raise ValueError(f"x {tuple(shape)} gate {tuple(gate.shape)} weight {tuple(weight.shape)} group {group}")
@@ -98,7 +98,7 @@ class _GatedGroupRMSNorm(torch.autograd.Function):
         weight = weight.contiguous()
         rows = x.shape[0]
         grid, block = _launch_shape(rows, features, group)
-        out = torch.empty_like(x, dtype=torch.promote_types(weight.dtype, x.dtype))
+        out = torch.empty_like(x, dtype=out_dtype or torch.promote_types(weight.dtype, x.dtype))
         rstd = torch.empty(rows, features // group, device=x.device, dtype=torch.float32)
         round_x = x.dtype != torch.float32
         _fwd_kernel[grid](
@@ -123,10 +123,20 @@ class _GatedGroupRMSNorm(torch.autograd.Function):
             ROWS=_ROWS, R=_R, BLOCK=block, ROUND_X=ctx.round_x, num_warps=_WARPS,
         )  # fmt: skip
         shape = dy.shape
-        return dx.view(shape), dgate.view(shape), dw.sum(0).to(weight.dtype), None, None
+        return dx.view(shape), dgate.view(shape), dw.sum(0).to(weight.dtype), None, None, None
 
 
-def gated_group_rms_norm(x: torch.Tensor, gate: torch.Tensor, weight: torch.Tensor, group: int, eps: float):
+def gated_group_rms_norm(
+    x: torch.Tensor,
+    gate: torch.Tensor,
+    weight: torch.Tensor,
+    group: int,
+    eps: float,
+    out_dtype: torch.dtype | None = None,
+):
     """``weight * rms_norm(x * silu(gate))``, the mean of squares taken per ``group`` consecutive features, in fp32;
-    the output takes the dtype ``weight * x`` would. Same roundings as ``NemotronHRMSNormGated``."""
-    return _GatedGroupRMSNorm.apply(x, gate, weight, group, eps)
+    the output takes the dtype ``weight * x`` would. Same roundings as ``NemotronHRMSNormGated``. ``out_dtype``, for an
+    fp32 ``x`` whose caller casts the output right after: the kernel stores it there, the cast's one rounding."""
+    if out_dtype is not None and x.dtype != torch.float32:
+        raise ValueError(f"out_dtype {out_dtype} for an input in {x.dtype} would round twice")
+    return _GatedGroupRMSNorm.apply(x, gate, weight, group, eps, out_dtype)

@@ -13,6 +13,9 @@ from torch.autograd.function import once_differentiable
 
 # Rows per block, warps, the dot's precision, and the state elements per program of the passing kernels.
 _BL, _WARPS, _PREC, _BLK = 32, 4, "ieee", 1024
+# Stages of the three kernels that sum a chunk's rows into a state or a group's heads into dB: the best of a sweep on
+# H200 at 8k tokens (1, 2, 4, 8 warps x 1 to 4 stages), every output bit for bit the same.
+_STAGES = 2
 # The read-out and dx kernels, which reload a state per block of rows: rows per block (and the slice of n each dot
 # sums), warps, stages; the best of a sweep on H100 at 8k tokens (16 to 128 rows, 1 to 8 warps, 1 to 3 stages).
 _OUT_BL, _OUT_WARPS, _OUT_STAGES = 64, 2, 2
@@ -218,7 +221,7 @@ class _SSDInter(torch.autograd.Function):
         x, B, C, y_diag = x.contiguous(), B.contiguous(), C.contiguous(), y_diag.contiguous()
         dims = {"L": length, "H": heads, "G": groups, "P": head_dim, "N": state, "BL": _BL, "PREC": _PREC}
         s = torch.empty(batch, chunks, heads, head_dim, state, device=x.device, dtype=torch.float32)
-        _state_fwd[(batch * chunks, heads)](x, acum, B, s, **dims, num_warps=_WARPS)
+        _state_fwd[(batch * chunks, heads)](x, acum, B, s, **dims, num_warps=_WARPS, num_stages=_STAGES)
         hin = torch.empty(batch, chunks + 1, heads, head_dim, state, device=x.device, dtype=torch.float32)
         owned = owner is not None
         _pass_fwd[(batch, heads, pn // _BLK)](
@@ -248,7 +251,7 @@ class _SSDInter(torch.autograd.Function):
         dy = dy.contiguous()
         f32 = {"device": x.device, "dtype": torch.float32}
         dh = torch.empty(batch, chunks, heads, head_dim, state, **f32)
-        _out_bwd_dh[(batch * chunks, heads)](dy, C, acum, dh, **dims, num_warps=_WARPS)
+        _out_bwd_dh[(batch * chunks, heads)](dy, C, acum, dh, **dims, num_warps=_WARPS, num_stages=_STAGES)
         dC = torch.empty_like(C)
         dacum = torch.empty(batch, chunks, length, heads, **f32)
         _out_bwd_dc[(batch * chunks, groups, length // _BL)](
@@ -268,7 +271,9 @@ class _SSDInter(torch.autograd.Function):
             B, x, acum, ds, dx, w, **out, num_warps=_OUT_WARPS, num_stages=_OUT_STAGES
         )
         dB = torch.empty_like(B)
-        _state_bwd_db[(batch * chunks, groups, length // _BL)](x, acum, ds, dB, **dims, num_warps=_WARPS)
+        _state_bwd_db[(batch * chunks, groups, length // _BL)](
+            x, acum, ds, dB, **dims, num_warps=_WARPS, num_stages=_STAGES
+        )
         # d/dA_cum[l] is the read-out's r[l] minus the state's w[l]; the chunk's last row also takes the sum of w and the
         # passing's. So d/da[k] = sum_{l >= k} r[l] + sum_{l < k} w[l] + the passing's: the two sums of w that the
         # suffix form subtracts cancel, so the prefix is shifted, never taken as cumsum(w) - w.

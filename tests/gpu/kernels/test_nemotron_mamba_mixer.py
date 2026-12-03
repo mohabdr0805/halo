@@ -15,7 +15,7 @@ from torch.utils.checkpoint import checkpoint
 from transformers import NemotronHConfig
 from transformers.models.nemotron_h import modeling_nemotron_h as nemotron_modeling
 
-from halo.kernels import gated_group_norm, ssd_inter, ssd_intra
+from halo.kernels import gated_group_norm, ssd_edges, ssd_inter, ssd_intra
 from halo.models.families import nemotron_h
 from halo.models.families.nemotron_h import apply_nemotron_h_patches, warm_nemotron_h_kernels
 from halo.models.gradient_checkpointing import scoped_checkpoint_func
@@ -45,6 +45,8 @@ _EDGE_DOCUMENTS = (1, 127, 128, 129, 257)
 # weight's gradients.
 _FP32_NORM = 1e-6
 _BF16_NORM_GRAD = 1e-3
+# The share of the norm's bf16 outputs that storing in the kernel may move by one step.
+_BF16_TIES = 2e-5
 _GC_GRAD_REL = 5e-3
 # Peak net of the block's gradients, reentrant recompute, with the per-group scan.
 _RECOMPUTE_MB_PER_TOKEN = 0.85
@@ -97,7 +99,7 @@ def _compiled_variants() -> int:
     """Every variant the scan and norm kernels have compiled or loaded in this process."""
     kernels = [
         kernel
-        for module in (ssd_intra, ssd_inter, gated_group_norm)
+        for module in (ssd_intra, ssd_inter, ssd_edges, gated_group_norm)
         for kernel in vars(module).values()
         if hasattr(kernel, "device_caches")
     ]
@@ -283,6 +285,39 @@ def test_the_kernels_equal_upstreams_at_fp64_in_a_batch(device: torch.device) ->
         assert fro_rel_err(ours_inputs[key].grad, value.grad) <= _FP32_SCAN, key
 
 
+def test_the_edge_kernels_equal_the_eager_ends(device: torch.device) -> None:
+    """The scan's input, its output and their gradients against the eager fp32 ops they replace, on a bf16 slice read
+    through its stride: bit for bit, but for the order of the sum over a head in dt's gradient."""
+    generator = torch.Generator(device=device).manual_seed(_SEED)
+    heads, head_dim, tokens = 64, 64, 1024
+    wide = torch.randn(1, tokens, heads * head_dim + 96, generator=generator, device=device, dtype=torch.bfloat16)
+    hidden = wide[..., : heads * head_dim].view(1, tokens, heads, head_dim).requires_grad_(True)
+    dt = torch.rand(1, tokens, heads, generator=generator, device=device).requires_grad_(True)
+    D = torch.randn(heads, generator=generator, device=device, dtype=torch.bfloat16).requires_grad_(True)
+    y = torch.randn(1, tokens, heads, head_dim, generator=generator, device=device)
+    cotangents = [torch.randn(1, tokens, heads, head_dim, generator=generator, device=device) for _ in range(2)]
+
+    def eager():
+        hidden32 = hidden.float()
+        return hidden32 * dt[..., None], y + D[..., None] * hidden32
+
+    def kernels():
+        scan_input, residual = ssd_edges.scan_in(hidden, dt, D)
+        return scan_input, ssd_edges.scan_out(y, residual, hidden, D)
+
+    results = []
+    for function in (eager, kernels):
+        scan_input, output = function()
+        loss = (scan_input * cotangents[0]).sum() + (output * cotangents[1]).sum()
+        results.append((scan_input, output, *torch.autograd.grad(loss, (hidden, dt, D))))
+    names = ("scan input", "output", "hidden grad", "dt grad", "D grad")
+    for name, reference, ours in zip(names, *results, strict=True):
+        error, same = fro_rel_err(ours.float(), reference.float()), torch.equal(ours, reference)
+        log(f"  {name}: {error:.2e} from eager, bit for bit {same}")
+        assert ours.dtype == reference.dtype and ours.shape == reference.shape, name
+        assert same or name in ("dt grad", "D grad") and error <= _FP32_NORM, name
+
+
 def test_a_loss_on_one_document_reaches_no_other(device: torch.device) -> None:
     """The loss read on the first or on the last document: the others' inputs get an exact zero, and its own gets what
     it gets alone. A document whose state overflows leaves the next one finite."""
@@ -324,8 +359,8 @@ def test_the_final_state_keeps_its_gradient(device: torch.device, stock_scan) ->
 
 
 def test_the_gated_norm_kernel_equals_upstreams(device: torch.device) -> None:
-    """As the mixer calls it: the scan's fp32 output, a bf16 gate and weight; output and every gradient. The block's
-    graph holds the kernel's backward."""
+    """The scan's fp32 output, a bf16 gate and weight; output and every gradient against upstream's, and without
+    autocast the same output stored in the gate's dtype. The block's graph holds the kernel's backward."""
     block = _block(device)
     norm = block.mixer.norm
     tokens, width = _ROW_TOKENS, norm.weight.numel()
@@ -336,13 +371,25 @@ def test_the_gated_norm_kernel_equals_upstreams(device: torch.device) -> None:
     grad = torch.randn(1, tokens, width, generator=generator, device=device)
     results = []
     for forward in (type(norm).forward.__wrapped__, type(norm).forward):
-        output = forward(norm, hidden, gate)
+        with torch.autocast("cuda", dtype=torch.bfloat16):  # the fp32 output, as upstream's
+            output = forward(norm, hidden, gate)
         results.append((output, *torch.autograd.grad(output, (hidden, gate, norm.weight), grad)))
     (upstream, *upstream_grads), (ours, *grads) = results
     assert ours.dtype == upstream.dtype and fro_rel_err(ours, upstream) <= _FP32_NORM
     bounds = (_FP32_NORM, _BF16_NORM_GRAD, _BF16_NORM_GRAD)
     for name, value, reference, bound in zip(("hidden", "gate", "weight"), grads, upstream_grads, bounds, strict=True):
         assert value.dtype == reference.dtype and fro_rel_err(value, reference) <= bound, name
+    # Stored in bf16 against the fp32 output cast there: the two variants' sums may part by one fp32 rounding, which
+    # moves a value next to a bf16 tie.
+    with torch.autocast("cuda", dtype=torch.bfloat16):
+        cast = norm(hidden, gate).to(torch.bfloat16)
+    stored = norm(hidden, gate)
+    moved = int((stored != cast).sum())
+    log(f"  bf16 output: {moved} of {cast.numel()} values off the cast one")
+    assert stored.dtype == torch.bfloat16 and moved <= _BF16_TIES * cast.numel()
+    leaves = (hidden, gate, norm.weight)
+    pair = [torch.autograd.grad(output, leaves, grad.bfloat16()) for output in (stored, cast)]
+    assert all(fro_rel_err(*values) <= bound for *values, bound in zip(*pair, bounds, strict=True))
     assert "_GatedGroupRMSNormBackward" in _graph_names(block(_hidden(2048, device)))
 
 
@@ -529,6 +576,9 @@ def run(ctx):
         checks,
         "the_kernels_equal_upstreams_at_fp64_in_a_batch",
         lambda: test_the_kernels_equal_upstreams_at_fp64_in_a_batch(device),
+    )
+    record_check(
+        checks, "the_edge_kernels_equal_the_eager_ends", lambda: test_the_edge_kernels_equal_the_eager_ends(device)
     )
     record_check(
         checks,

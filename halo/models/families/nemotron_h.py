@@ -19,6 +19,8 @@ from torch import nn
 
 from halo.hardware import device_total_bytes
 from halo.kernels.gated_group_norm import gated_group_rms_norm
+from halo.kernels.ssd_edges import DTYPES as _EDGE_DTYPES
+from halo.kernels.ssd_edges import scan_in, scan_out
 from halo.kernels.ssd_inter import ssd_inter
 from halo.kernels.ssd_intra import cumulative_decay, ssd_intra
 from halo.models.attention.layout import LINEAR_ATTENTION_LAYER_TYPE
@@ -90,6 +92,22 @@ def _inter_kernel_fits(x: torch.Tensor, state_size: int) -> bool:
     return chunk % 64 == 0 and state_size >= 64 and power_of_two and (head_dim * state_size) % 1024 == 0
 
 
+# Below this many tokens the eager ends are faster on an H200: four launches cost more than the memory they save.
+_EDGE_MIN_TOKENS = 4096
+
+
+def _edge_kernels_fit(hidden_states, D, chunk_size, state_size, groups, plain: bool) -> bool:
+    """The kernels of the scan's two ends (:mod:`halo.kernels.ssd_edges`), where the scan's own all run: whole chunks,
+    a ``D`` per head, no state to take or to give a gradient."""
+    batch, length, heads, head_dim = hidden_states.shape
+    if not plain or length % chunk_size or D.shape != (heads,) or hidden_states.dtype not in _EDGE_DTYPES:
+        return False
+    if batch * length < _EDGE_MIN_TOKENS:
+        return False
+    chunked = hidden_states.reshape(batch, -1, chunk_size, heads, head_dim)
+    return _intra_kernel_fits(chunked, heads // groups) and _inter_kernel_fits(chunked, state_size)
+
+
 # The part of the device that the scan outputs kept for a recompute may take, over every Mamba layer of the tower.
 _REPLAY_SHARE = 1 / 8
 _mamba_layers: ContextVar[int] = ContextVar("nemotron_h_mamba_layers", default=0)
@@ -143,32 +161,45 @@ def _grouped_chunk_scan(
         dt = F.softplus(dt)
     dt = torch.clamp(dt, min=dt_limit[0], max=dt_limit[1]).float()
 
-    hidden_states = hidden_states.float()
     pad_size = (chunk_size - length % chunk_size) % chunk_size
-    # Upstream's pad copies even when there is nothing to pad, as for a whole chunk-sized row or aligned documents.
-    padded = nemotron_modeling.pad_tensor_by_size(hidden_states, pad_size) if pad_size else hidden_states
-    residual = D[..., None] * padded
+    plain = initial_states is None and not state_grad
+    edges = _edge_kernels_fit(hidden_states, D, chunk_size, state_size, groups, plain)
+    if edges:
+        scan_input, residual = scan_in(hidden_states, dt, D)
+    else:
+        hidden_states = hidden_states.float()
+        # Upstream's pad copies even when there is nothing to pad, as for a whole chunk-sized row or aligned documents.
+        padded = nemotron_modeling.pad_tensor_by_size(hidden_states, pad_size) if pad_size else hidden_states
+        residual = D[..., None] * padded
+        scan_input = hidden_states * dt[..., None]
 
     x, A, B, C = (
         nemotron_modeling.reshape_into_chunks(tensor, pad_size, chunk_size)
         if pad_size
         else tensor.reshape(batch, -1, chunk_size, *tensor.shape[2:])
-        for tensor in (hidden_states * dt[..., None], A.to(hidden_states.dtype) * dt, B.float(), C.float())
+        for tensor in (scan_input, A.float() * dt, B.float(), C.float())
     )
+    del scan_input
     chunks = x.shape[1]
     kernels = _intra_kernel_fits(x, heads_per_group)
     fits = kernels and initial_states is None and _inter_kernel_fits(x, state_size)
     # Taken with or without a replay to make, as the recompute reads the slots in the first pass's order.
     slot = _replay_slot(x) if fits else None
     fused = fits and not state_grad
+    if edges and not fused:
+        raise RuntimeError("The scan's edge kernels ran without its own: the residual holds no value.")
     replay = slot.get("y") if fused and slot is not None else None
     acum = cumulative_decay(A) if kernels else None
     y_diag = ssd_intra(x, A, acum, B, C, replay) if kernels else None
     if fused:
         y, final_state = ssd_inter(x, A, acum, B, C, y_diag, chunk_owner, replay)
+        if edges:  # the slot keeps the whole output, and the recompute launches nothing for it
+            output = scan_out(y.reshape(batch, -1, heads, head_dim), residual, hidden_states, D, replay)
+            y = output.view_as(x)
+        else:
+            output = y.reshape(batch, -1, heads, head_dim) + residual
         if slot is not None and replay is None:
             slot["y"] = y
-        output = y.reshape(batch, -1, heads, head_dim) + residual
         return (output[:, :length] if pad_size > 0 else output), final_state
     A = A.permute(0, 3, 1, 2)
     A_cumsum = torch.cumsum(A, dim=-1)
@@ -328,7 +359,12 @@ def _patch_gated_norm() -> None:
             or gate.shape != hidden_states.shape
         ):
             return original_forward(self, hidden_states, gate)
-        return gated_group_rms_norm(hidden_states, gate, self.weight, self.group_size, self.variance_epsilon)
+        # Without autocast the gate is in the mixer's input dtype, which the mixer casts this output to right after: from
+        # an fp32 scan output the kernel stores it there, the one rounding that cast makes.
+        stored = hidden_states.dtype == torch.float32 and gate.dtype in kernel_dtypes
+        out_dtype = gate.dtype if stored and not torch.is_autocast_enabled("cuda") else None
+        weight, eps = self.weight, self.variance_epsilon
+        return gated_group_rms_norm(hidden_states, gate, weight, self.group_size, eps, out_dtype)
 
     patch_layer_forward(norm_cls, forward)
 
@@ -407,10 +443,16 @@ def _warm_mixer_kernels(
         if inter:
             owner = torch.arange(2, device=device)
             outputs += [ssd_inter(x, a, acum, B, C, outputs[0], chunk_owner)[0] for chunk_owner in (None, owner)]
+    if inter and gate_dtype in _EDGE_DTYPES:  # the scan's two ends, on the conv's dtype
+        hidden, dt = leaf(1, 2 * chunk, heads, head_dim, dtype=gate_dtype), leaf(1, 2 * chunk, heads)
+        scan_input, residual = scan_in(hidden, dt, leaf(heads))
+        outputs.append(scan_out(scan_input, residual, hidden, leaf(heads)))
     if gate_dtype in (torch.float32, torch.bfloat16, torch.float16):
         features = heads * head_dim
         scan_output, gate = leaf(2 * chunk, features), leaf(2 * chunk, features, dtype=gate_dtype)
-        outputs.append(gated_group_rms_norm(scan_output, gate, leaf(features, dtype=norm_dtype), norm_group, eps))
+        for out_dtype in (None, gate_dtype):  # under autocast, and without
+            weight = leaf(features, dtype=norm_dtype)
+            outputs.append(gated_group_rms_norm(scan_output, gate, weight, norm_group, eps, out_dtype))
     if outputs:
         torch.autograd.backward([output.float().sum() for output in outputs])
     torch.cuda.synchronize(device)

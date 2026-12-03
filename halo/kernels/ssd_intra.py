@@ -10,8 +10,11 @@ import triton
 import triton.language as tl
 from torch.autograd.function import once_differentiable
 
-# Rows of l (or s) per block, warps, and the dot's precision ("ieee": plain fp32, no TF32).
-_BL, _WARPS, _PREC = 32, 4, "ieee"
+# Rows of l (or s) per block, and the dot's precision ("ieee": plain fp32, no TF32).
+_BL, _PREC = 32, "ieee"
+# The forward and dx kernels, best of a sweep on H200 at 8k tokens (1, 2, 4, 8 warps x 1 to 4 stages), every output
+# bit for bit the same.
+_WARPS, _STAGES = 2, 2
 # The fused dG and dA kernel, best of a sweep on H200 (1, 2, 4, 8 warps x 1, 2, 3 stages) at 8k and 49k tokens.
 _DGDA_WARPS, _DGDA_STAGES = 1, 1
 
@@ -115,7 +118,7 @@ def _launch(kernel, grid_mid: int, *tensors, x, acum, G, hpg):
     kernel[(batch * chunks, grid_mid, length // _BL)](
         *tensors, hpg,
         x.stride(1), x.stride(2), x.stride(3), acum.stride(1), acum.stride(2), G.stride(1), G.stride(2),
-        L=length, P=head_dim, BL=_BL, PREC=_PREC, num_warps=_WARPS,
+        L=length, P=head_dim, BL=_BL, PREC=_PREC, num_warps=_WARPS, num_stages=_STAGES,
     )  # fmt: skip
 
 
