@@ -242,6 +242,39 @@ def test_documents_start_at_chunk_boundaries():
     assert owner.tolist() == [0, 0, 1, 2, 2, 3]
 
 
+def test_the_aligned_indices_of_an_evaluation_train():
+    """They are cached, and autograd saves no tensor made under ``inference_mode``."""
+    nemotron_h._chunk_aligned.cache_clear()
+    lengths = (5, 3)
+    inputs = _scan_inputs(1, sum(lengths), requires_grad=True)
+    with torch.inference_mode():
+        nemotron_h._document_chunk_scan(**inputs, **_scan_arguments(), seq_idx=_seq_idx(lengths))
+    nemotron_h._document_chunk_scan(**inputs, **_scan_arguments(), seq_idx=_seq_idx(lengths)).sum().backward()
+    assert all(tensor.grad.isfinite().all() for tensor in inputs.values())
+
+
+def test_a_document_that_overflows_stays_in_its_own():
+    """Forward and backward: a state past fp32 in one document reaches neither its neighbours' outputs nor their
+    gradients, and the neighbours are the bit they are alone."""
+    lengths = (16, 16, 16)
+    inputs = _scan_inputs(1, sum(lengths))
+    with torch.no_grad():
+        inputs["hidden_states"][:, 16:32] = 1e30
+        inputs["B"][:, 16:32] = 1e30
+    spans = _spans_of(lengths)
+    alone = _alone(nemotron_h._document_chunk_scan, inputs, spans)
+    inputs = {key: value.requires_grad_(True) for key, value in inputs.items()}
+    row = nemotron_h._document_chunk_scan(**inputs, **_scan_arguments(), seq_idx=_seq_idx(lengths))
+    assert not row[:, 16:32].isfinite().all(), "the middle document has to overflow"
+    for index in (0, 2):
+        start, stop = spans[index][1:]
+        assert _rel(row[:, start:stop], alone[index]) < _EXACT
+    row[:, 32:].sum().backward()
+    for key, value in inputs.items():
+        assert value.grad[:, 32:].isfinite().all(), key
+        assert not value.grad[:, :16].any(), key
+
+
 def test_every_input_reaches_its_documents_through_one_gather():
     """One gather per input and one back, whatever the number of documents: the backward scatters each once."""
     lengths = (4,) * 16

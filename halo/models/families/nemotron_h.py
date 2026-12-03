@@ -63,7 +63,9 @@ def _chunk_aligned(lengths: tuple[int, ...], chunk: int, device: torch.device) -
         gather += [*range(start, start + length), *[start + length - 1] * (chunks * chunk - length)]
         owner += [document] * chunks
         start += length
-    return tuple(torch.tensor(index, dtype=torch.long, device=device) for index in (gather, scatter, owner))
+    # A later training step reuses them, and autograd saves no inference tensor.
+    with torch.inference_mode(False):
+        return tuple(torch.tensor(index, dtype=torch.long, device=device) for index in (gather, scatter, owner))
 
 
 # Every Mamba layer of a forward and its recompute read one host copy of the row's boundaries.
@@ -96,13 +98,20 @@ _mamba_layers: ContextVar[int] = ContextVar("nemotron_h_mamba_layers", default=0
 def _replay_slot(x: torch.Tensor) -> dict | None:
     """Where a reentrant checkpoint's first pass leaves the scan's output for its recompute, ``None`` outside one."""
     scope, layers = active_recompute_scope(), _mamba_layers.get()
-    if scope is None or not layers or x.shape[:3].numel() < MIN_TOKENS:
+    if scope is None or scope.is_spent or not layers or x.shape[:3].numel() < MIN_TOKENS:
         return None
     if layers * x.nbytes > _REPLAY_SHARE * (device_total_bytes(str(x.device)) or 0):
         return None
     if not scope.is_reentrant_recompute and (torch.is_grad_enabled() or not scope.grad_enabled):
         return None
     return scope.slot(_grouped_chunk_scan, "scan")
+
+
+def _passed_states(states: torch.Tensor, decays: torch.Tensor, previous: torch.Tensor) -> torch.Tensor:
+    """The state entering each chunk and the one past the last, from each chunk's own state and total log decay."""
+    decay_chunk = nemotron_modeling.segment_sum(F.pad(decays, (1, 0)))
+    joined = torch.cat([previous, states], dim=1)
+    return torch.einsum("bzch,bzhpn->bchpn", torch.exp(decay_chunk).transpose(1, 3), joined)
 
 
 def _grouped_chunk_scan(
@@ -148,9 +157,11 @@ def _grouped_chunk_scan(
     )
     chunks = x.shape[1]
     kernels = _intra_kernel_fits(x, heads_per_group)
-    fused = kernels and initial_states is None and not state_grad and _inter_kernel_fits(x, state_size)
-    slot = _replay_slot(x) if fused else None
-    replay = slot.get("y") if slot is not None else None
+    fits = kernels and initial_states is None and _inter_kernel_fits(x, state_size)
+    # Taken with or without a replay to make, as the recompute reads the slots in the first pass's order.
+    slot = _replay_slot(x) if fits else None
+    fused = fits and not state_grad
+    replay = slot.get("y") if fused and slot is not None else None
     acum = cumulative_decay(A) if kernels else None
     y_diag = ssd_intra(x, A, acum, B, C, replay) if kernels else None
     if fused:
@@ -180,14 +191,17 @@ def _grouped_chunk_scan(
         if initial_states is None
         else initial_states[:, None].to(dtype=states.dtype, device=states.device)
     )
-    decay_chunk = nemotron_modeling.segment_sum(F.pad(A_cumsum[:, :, :, -1], (1, 0)))
-    if chunk_owner is not None:  # the state entering chunk i sums chunks j - 1 of its own document only
-        entering = torch.cat([chunk_owner, chunk_owner[-1:]])
-        leaving = torch.cat([chunk_owner[:1], chunk_owner])
-        decay_chunk = decay_chunk.masked_fill(entering[:, None] != leaving[None, :], float("-inf"))
-    joined = torch.cat([previous, states], dim=1)
-    new_states = torch.einsum("bzch,bzhpn->bchpn", torch.exp(decay_chunk).transpose(1, 3), joined)
-    states, final_state = new_states[:, :-1], new_states[:, -1]
+    decays = A_cumsum[:, :, :, -1]
+    if chunk_owner is None:
+        passed = _passed_states(states, decays, previous)
+        states, final_state = passed[:, :-1], passed[:, -1]
+    else:
+        # Each document alone, as a product with a zero decay lets an infinite state cross.
+        counts = torch.bincount(chunk_owner).tolist()
+        pieces = zip(states.split(counts, dim=1), decays.split(counts, dim=2), strict=True)
+        passed = [_passed_states(piece, decay, previous) for piece, decay in pieces]
+        states = torch.cat([piece[:, :-1] for piece in passed], dim=1)
+        final_state = passed[-1][:, -1]
 
     grouped_states = states.reshape(batch, chunks, groups, heads_per_group, head_dim, state_size)
     y_off = (

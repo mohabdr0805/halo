@@ -111,15 +111,15 @@ projection the fused loss replaces (DeepSeek-V4, Laguna and Qwen3.8-Flash-Next, 
 A head that casts its logits to fp32 (Nemotron-H, declared `fp32_logits`) keeps the cast on a forward with no labels, so
 a log-softmax over them runs in the dtype it does unfused.
 
-The fused loss reads and rewrites the whole head gradient once per chunk, so Halo takes fewer chunks on short rows:
-8 times Liger's `chunk_mem_const` up to 8,192 tokens, 4 at 16,384, 2 at 32,768 and Liger's own beyond, where the
-transient memory would grow. At 1,024 tokens the loss takes 5 ms against 31 ms with Liger's default (one H200,
-Lightning's head).
-
 There the term would silently leave the objective, so use `moe_balancing: bias_update`, or
 `bias_update_transient` on Qwen3.8-Flash-Next, which has no bias slot. A head that only
 forwards the flag (Zaya, Mistral 4, LFM-2, Cohere 2) passes it through to the backbone, whose router logits
 reach the output as they do unfused.
+
+The fused loss reads and rewrites the whole head gradient once per chunk, so Halo takes fewer chunks on short rows:
+8 times Liger's `chunk_mem_const` up to 8,192 tokens, 4 at 16,384, 2 at 32,768 and Liger's own beyond, where the
+transient memory would grow. At 1,024 tokens the loss takes 5 ms against 31 ms with Liger's default (one H200,
+Lightning's head). A caller that passes `chunk_mem_const` keeps its own value.
 
 ### Fused loss under a multimodal wrapper
 

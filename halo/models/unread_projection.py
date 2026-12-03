@@ -51,13 +51,16 @@ def _unread_linear(linear: nn.Linear, x: torch.Tensor) -> torch.Tensor:
 
 
 def _skippable(linear: nn.Module | None) -> bool:
-    return type(linear) is nn.Linear and linear.bias is None and "forward" not in vars(linear)
+    if type(linear) is not nn.Linear or linear.bias is not None:
+        return False
+    return "forward" not in vars(linear) and not linear._forward_hooks  # a hook reads the value
 
 
 @contextlib.contextmanager
 def unread_projections(layer: nn.Module, projections: Iterable[nn.Module | None]) -> Iterator[None]:
     """In ``layer``'s own reentrant recompute, ``projections`` compute no value. Each has to feed ``layer``'s output and
-    nothing else, through adds and views. A projection with a bias, an adapter or a forward of its own runs whole."""
+    nothing else, through adds and views. A projection with a bias, an adapter, a forward hook or a forward of its own
+    runs whole."""
     scope = active_recompute_scope()
     skipped = []
     if scope is not None and scope.is_reentrant_recompute and layer.gradient_checkpointing and layer.training:

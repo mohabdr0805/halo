@@ -54,6 +54,11 @@ class RecomputeScope:
         """The reentrant checkpoint runs its first pass without grad, and reads no value of the second's output."""
         return self.is_recompute and not self._first_pass_grad
 
+    @property
+    def is_spent(self) -> bool:
+        """A recompute ran and dropped the slots, so a further backward of the frame has nothing to replay."""
+        return self._pass > 2
+
     def slot(self, owner: object, name: str) -> dict:
         key = (id(owner), name)
         index = self._cursors.get(key, 0)

@@ -421,11 +421,52 @@ def test_the_replayed_recompute_changes_no_gradient(device: torch.device, length
     with _seen_replays(1.0) as replays:
         loss, grads = _loss_and_grads(block, hidden, True, **kwargs)
         assert replays == [False, True], replays
+        hidden_grad, hidden.grad = hidden.grad, None
         whole_loss, whole_grads = _loss_and_grads(block, hidden, True, scoped=False, **kwargs)
         assert replays == [False, True, False, False], replays
-    assert torch.equal(loss, whole_loss)
+    assert torch.equal(loss, whole_loss) and torch.equal(hidden_grad, hidden.grad)
     moved = [name for name, grad in grads.items() if not torch.equal(grad, whole_grads[name])]
     assert set(moved) <= {"mixer.conv1d.weight", "mixer.conv1d.bias"}, moved
+
+
+def test_a_second_backward_runs_the_scan_whole(device: torch.device) -> None:
+    """``retain_graph`` reruns a recompute whose slots the first dropped, and gives the gradient of the first."""
+    block = _checkpointed(_block(device), True)
+    hidden = _hidden(_ROW_TOKENS, device).requires_grad_(True)
+    with _seen_replays(1.0) as replays:
+        loss = block(hidden).float().pow(2).mean()
+        loss.backward(retain_graph=True)
+        first = hidden.grad.clone()
+        hidden.grad = None
+        loss.backward()
+    assert replays == [False, True, False], replays
+    assert fro_rel_err(hidden.grad, first) <= _GC_GRAD_REL
+
+
+def test_a_scan_with_a_final_state_keeps_the_slots_in_order(device: torch.device) -> None:
+    """Such a scan runs the kernels in the first pass and the eager passing in the recompute. The scan after it still
+    finds its own output, and the pair gives the gradient of a recompute that replays nothing."""
+    inputs, arguments = _scan_inputs(_block(device), 1, _ROW_TOKENS, device)
+    inputs = {key: value.detach() for key, value in inputs.items()}
+    values = {key: value for key, value in inputs.items() if key != "hidden_states"}
+
+    def pair(x: torch.Tensor) -> torch.Tensor:
+        token = nemotron_h._mamba_layers.set(1)  # The mixer's, in the thread each pass runs on.
+        try:
+            nemotron_h._document_chunk_scan(x, **values, **arguments | {"return_final_states": True})
+            return torch.tanh(nemotron_h._document_chunk_scan(-0.5 * x, **values, **arguments))
+        finally:
+            nemotron_h._mamba_layers.reset(token)
+
+    run = functools.partial(checkpoint, use_reentrant=True)
+    gradients = []
+    for checkpoint_func in (run, scoped_checkpoint_func(run)):
+        x = inputs["hidden_states"].clone().requires_grad_(True)
+        with _seen_replays(1.0) as replays:
+            checkpoint_func(pair, x).sum().backward()
+        gradients.append(x.grad)
+    assert replays.count(True) == 1, replays
+    assert fro_rel_err(gradients[1], gradients[0]) <= _FP32_SCAN
 
 
 def test_the_recompute_stays_under_its_bar(device: torch.device, tokens: int) -> None:
@@ -515,6 +556,16 @@ def run(ctx):
             f"the_replayed_recompute_changes_no_gradient[{name}]",
             functools.partial(test_the_replayed_recompute_changes_no_gradient, device, lengths),
         )
+    record_check(
+        checks,
+        "a_second_backward_runs_the_scan_whole",
+        functools.partial(test_a_second_backward_runs_the_scan_whole, device),
+    )
+    record_check(
+        checks,
+        "a_scan_with_a_final_state_keeps_the_slots_in_order",
+        functools.partial(test_a_scan_with_a_final_state_keeps_the_slots_in_order, device),
+    )
     record_check(
         checks,
         "the_replay_keeps_to_its_bounds",

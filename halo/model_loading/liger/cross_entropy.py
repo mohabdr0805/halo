@@ -161,8 +161,8 @@ def _fused_causal_lm_loss(
         shift_labels=shift_labels,
         # Off the head, as a composite wrapper's `config.hidden_size` is the wrapper's.
         hidden_size=model.lm_head.weight.shape[-1],
-        chunk_mem_const=_loss_chunk_budget(fused_hidden_states.shape[:-1].numel()),
-        **kwargs,
+        # The caller's own budget wins.
+        **{"chunk_mem_const": _loss_chunk_budget(fused_hidden_states.shape[:-1].numel()), **kwargs},
     )
     loss, _, token_accuracy, _ = unpack_cross_entropy_result(result)
     return loss, token_accuracy

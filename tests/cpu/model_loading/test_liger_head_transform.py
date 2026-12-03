@@ -120,5 +120,30 @@ def test_nemotrons_unfused_logits_stay_in_the_dtype_its_head_returns(monkeypatch
     assert uncast.logits.dtype == torch.bfloat16, "the cast is not what keeps them in fp32"
 
 
+@pytest.mark.parametrize(
+    ("tokens", "expected"), [(1, 8), (8192, 8), (8193, 7), (16384, 4), (32768, 2), (65536, 1), (98304, 1), (0, 8)]
+)
+def test_a_longer_row_takes_a_smaller_loss_budget(tokens, expected):
+    assert cross_entropy._loss_chunk_budget(tokens) == expected
+
+
+@pytest.mark.parametrize(("given", "seen"), [({}, 8), ({"chunk_mem_const": 1}, 1)])
+def test_the_loss_budget_follows_the_caller(monkeypatch, given, seen):
+    """By default from the row's tokens, and the caller's own when it passes one."""
+    taken = []
+
+    def spy(*args, chunk_mem_const, **kwargs):
+        taken.append(chunk_mem_const)
+        return _torch_fused_loss(*args, **kwargs)
+
+    model = _tiny_fused_model("nemotron_h", monkeypatch)
+    monkeypatch.setattr(cross_entropy, "LigerForCausalLMLoss", spy)
+    hidden = torch.randn(1, 16, model.lm_head.weight.shape[-1])
+    labels = torch.zeros(1, 16, dtype=torch.long)
+    transform = types.SimpleNamespace(scale_hidden=lambda states: states, logit_scale=None)
+    cross_entropy._fused_causal_lm_loss(model, transform, hidden, labels, None, dict(given))
+    assert taken == [seen]
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))

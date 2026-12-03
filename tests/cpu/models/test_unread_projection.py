@@ -125,5 +125,18 @@ def test_a_replaced_projection_runs_whole(skips):
         assert torch.equal(value, replaced[name]), name
 
 
+def test_a_hooked_projection_runs_whole(skips):
+    """A forward hook reads the output, so it sees the same values in both passes and its gradient stays."""
+
+    def hooked(block):
+        block.mixer.out_proj.register_forward_hook(lambda module, args, output: output.square())
+
+    whole = _grads("mamba", torch.float32, scoped=False, prepare=hooked)
+    skipped = _grads("mamba", torch.float32, scoped=True, prepare=hooked)
+    assert not skips
+    for name, value in whole.items():
+        assert torch.equal(value, skipped[name]), name
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))

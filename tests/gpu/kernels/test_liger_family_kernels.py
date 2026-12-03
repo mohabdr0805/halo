@@ -9,6 +9,7 @@ not be the stock module. Cohere's ``logit_scale`` fold is exact only because ``(
 import importlib
 import inspect
 import time
+import types
 
 import torch
 from liger_kernel.transformers.swiglu import LigerExperts
@@ -17,6 +18,7 @@ from transformers.models.auto.configuration_auto import CONFIG_MAPPING
 
 from halo.distributed.expert_parallel.config import EPConfig
 from halo.distributed.expert_parallel.parallelize import apply_ep_layers
+from halo.model_loading.liger import cross_entropy
 from halo.model_loading.liger.family_specs import LIGER_FAMILY_SPECS
 from tests.common.ep_reference import compare_grad, ep_layers
 from tests.common.harness import gpu_test_main, record_check
@@ -27,7 +29,7 @@ from tests.common.models import (
     TINY_NEMOTRON_H_CONFIG,
     TINY_QWEN35_MOE_CONFIG,
 )
-from tests.common.numerics import cos_sim, max_abs_rel_err, max_or_nan
+from tests.common.numerics import cos_sim, fro_rel_err, max_abs_rel_err, max_or_nan
 from tests.common.rank_log import log
 
 SEED = 42
@@ -415,6 +417,39 @@ def _check_fused_head(model_type, tiny_config, device) -> None:
     assert worst_cos > GRAD_COS_MIN, f"{model_type} gradient {worst_name} diverged (cos={worst_cos:.5f})"
 
 
+def _check_loss_budget(device) -> None:
+    """Against fp32, Halo's budget loses nothing to Liger's own on the loss and the hidden states' gradient, and is
+    nearer on the head's, which bf16 accumulates over fewer chunks."""
+    vocab, hidden_size, tokens = 32768, 256, 8192
+    assert cross_entropy._loss_chunk_budget(tokens) == 8
+    generator = torch.Generator(device=device).manual_seed(SEED)
+    states = torch.randn(1, tokens, hidden_size, generator=generator, device=device, dtype=torch.bfloat16)
+    weight = torch.randn(vocab, hidden_size, generator=generator, device=device, dtype=torch.bfloat16) * 0.02
+    labels = torch.randint(0, vocab, (1, tokens), generator=generator, device=device)
+
+    def losses_and_grads(**given) -> list[torch.Tensor]:
+        model = types.SimpleNamespace(lm_head=torch.nn.Linear(hidden_size, vocab, bias=False, device=device))
+        model.lm_head.weight = torch.nn.Parameter(weight.clone())
+        leaf = states.clone().requires_grad_(True)
+        transform = types.SimpleNamespace(scale_hidden=lambda value: value, logit_scale=None)
+        loss, _ = cross_entropy._fused_causal_lm_loss(model, transform, leaf, labels, None, given)
+        loss.backward()
+        return [loss.detach().float(), leaf.grad.float(), model.lm_head.weight.grad.float()]
+
+    reference = states.float().requires_grad_(True)
+    head = weight.float().requires_grad_(True)
+    loss = torch.nn.functional.cross_entropy((reference @ head.T)[0, :-1], labels[0, 1:])
+    loss.backward()
+    expected = [loss.detach(), reference.grad, head.grad]
+    default, own = losses_and_grads(), losses_and_grads(chunk_mem_const=1)
+    ours = [fro_rel_err(value, exact) for value, exact in zip(default, expected, strict=True)]
+    ligers = [fro_rel_err(value, exact) for value, exact in zip(own, expected, strict=True)]
+    log(f"  error to fp32 (loss, hidden, head): budget 8 {ours}, budget 1 {ligers}")
+    assert ours[0] <= ligers[0] + 1e-5
+    assert ours[1] <= 1.02 * ligers[1]
+    assert ours[2] < ligers[2]
+
+
 @gpu_test_main(min_world_size=1, prefix="test_liger_family_kernels")
 def run(ctx) -> dict:
     checks: dict[str, bool] = {}
@@ -432,6 +467,9 @@ def run(ctx) -> dict:
                 model_type, tiny_config, ctx.device
             ),
         )
+
+    log("\n--- fused loss budget ---")
+    record_check(checks, "fused_loss_budget", lambda: _check_loss_budget(ctx.device))
 
     log("\n--- RMSNorm ---")
     for spec in NATIVE_SPECS:
