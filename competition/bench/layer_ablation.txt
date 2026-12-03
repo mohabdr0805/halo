@@ -1,0 +1,28 @@
+# H200 (HF Jobs), one container, 2026-12-03, medians of 15 passes, 3 rounds (min to max of the rounds).
+  1024 einsum scan             6.52 ms (6.26 to 6.71)
+  1024 + scan kernels          4.94 ms (4.92 to 4.98)
+  1024 + gated norm            4.94 ms (4.74 to 5.10)
+  1024 + unread projection     4.93 ms (4.83 to 5.31)
+  1024 + scan replay           4.79 ms (4.75 to 4.82)
+  1024 fused loss, chunk_mem_const 1:   31.57 ms
+  1024 fused loss, chunk_mem_const 8:    5.07 ms
+  8192 einsum scan            27.05 ms (27.05 to 27.06)
+  8192 + scan kernels         15.76 ms (15.70 to 15.76)
+  8192 + gated norm           13.52 ms (13.50 to 13.56)
+  8192 + unread projection    13.29 ms (13.28 to 13.33)
+  8192 + scan replay          12.63 ms (12.63 to 12.64)
+  8192 fused loss, chunk_mem_const 1:   38.75 ms
+  8192 fused loss, chunk_mem_const 8:   28.23 ms
+ 16384 einsum scan            53.59 ms (53.58 to 53.60)
+ 16384 + scan kernels         30.03 ms (30.02 to 30.03)
+ 16384 + gated norm           25.78 ms (25.77 to 25.80)
+ 16384 + unread projection    25.37 ms (25.33 to 25.37)
+ 16384 + scan replay          24.07 ms (24.06 to 24.11)
+ 16384 fused loss, chunk_mem_const 1:   65.54 ms
+ 16384 fused loss, chunk_mem_const 4:   57.80 ms
+
+# The base commit (db5cca3f) and this tree, same layer, another H200 job, two alternating runs each:
+== base 1 1024: wall 7.06 b2b 7.01 peak 632 MiB | 8192: wall 27.31 b2b 27.10 peak 3788 MiB | 16384: wall 54.19 b2b 53.96 peak 7405 MiB
+== fix 1 1024: wall 4.99 b2b 4.93 peak 367 MiB | 8192: wall 12.55 b2b 12.32 peak 1779 MiB | 16384: wall 23.90 b2b 23.67 peak 3391 MiB
+== base 2 1024: wall 6.90 b2b 6.85 peak 632 MiB | 8192: wall 27.32 b2b 27.10 peak 3788 MiB | 16384: wall 54.18 b2b 53.97 peak 7405 MiB
+== fix 2 1024: wall 4.97 b2b 4.93 peak 367 MiB | 8192: wall 12.55 b2b 12.30 peak 1779 MiB | 16384: wall 23.90 b2b 23.65 peak 3391 MiB

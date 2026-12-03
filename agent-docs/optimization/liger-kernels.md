@@ -117,7 +117,7 @@ forwards the flag (Zaya, Mistral 4, LFM-2, Cohere 2) passes it through to the ba
 reach the output as they do unfused.
 
 The fused loss reads and rewrites the whole head gradient once per chunk, so Halo takes fewer chunks on short rows:
-8 times Liger's `chunk_mem_const` up to 8,192 tokens, 4 at 16,384, 2 at 32,768 and Liger's own beyond, where the
+`chunk_mem_const` 8 up to 8,192 tokens, 4 at 16,384, 2 at 32,768 and Liger's 1 beyond, where the
 transient memory would grow. At 1,024 tokens the loss takes 5 ms against 31 ms with Liger's default (one H200,
 Lightning's head). A caller that passes `chunk_mem_const` keeps its own value.
 
