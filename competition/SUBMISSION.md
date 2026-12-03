@@ -12,7 +12,7 @@
 
 ## What changed and why
 
-Nemotron 3.5 Lightning has 23 Mamba layers out of 52, and in Halo their chunked scan runs as a chain of fp32 einsums, which writes a [chunk, chunk] decay and score tile of every head to memory and reads it back. I replaced it with Triton kernels, forward and backward, in `halo/kernels/`. `ssd_intra.py` does the part inside a chunk, with the decay and the causal mask computed in registers, and `ssd_inter.py` passes the state from one chunk to the next in one pass over the chunks, where upstream builds a [chunks, chunks] product per head. `gated_group_norm.py` does the mixer's gated RMS norm in one pass over memory, where the eager form runs eight elementwise ops and a reduction, and runs them again under recompute. The packed documents of a row now go through one scan, each document starts at a chunk boundary and is padded with its own last token, so no state crosses from one document to the next and the pads get a zero gradient. Every product and sum stays in fp32 without TF32, and the cumulative decay is taken in fp64, so only the summation order changes, and each program writes its own outputs without atomics, so a run is repeatable. The patch is wired in `halo/models/families/nemotron_h.py`, and it keeps upstream's einsums for the shapes the kernels don't take.
+I profiled a Mamba layer of Nemotron 3.5 Lightning (23 of its 52 layers), and the slowest block was the part of the scan inside a chunk, because it writes a [chunk, chunk] decay and score tile of every head to memory and reads it back. So I wrote Triton kernels in `halo/kernels/`, forward and backward, for that part (`ssd_intra.py`), for the state that goes from one chunk to the next (`ssd_inter.py`) and for the gated norm after the scan (`gated_group_norm.py`). I also put all the packed documents of a row in one scan, each one starts at a chunk boundary so no state goes to the next. At 1,024 tokens the loss was slow because Liger cuts the row into 32 chunks and each one reads and rewrites the head's whole gradient, so I give short rows fewer chunks (`halo/model_loading/liger/cross_entropy.py`). A reentrant checkpoint also recomputes each block but nothing reads its output, so I skip the last projections there (`halo/models/unread_projection.py`), and I reuse the scan output of the first pass when the GPU has the memory for it. The kernels stay in fp32 without TF32, but they take the cumulative decay in fp64, and I wired them in `halo/models/families/nemotron_h.py`.
 
 ## Result
 
@@ -24,7 +24,7 @@ Nemotron 3.5 Lightning has 23 Mamba layers out of 52, and in Halo their chunked 
 python scripts/benchmarks/reference/compare.py measure nemotron-3.5-lightning-sft-ep8 --point 8192x1
 ```
 
-8 H100 on one node, measured on H100. [minutes, measured from an empty scratch root]
+8 H200 on one node, measured on H200. [minutes, measured from an empty scratch root]
 
 ## What it builds on
 
@@ -32,7 +32,7 @@ Nothing. The chunked scan is the Mamba-2 SSD algorithm that upstream's code alre
 
 ## Limits
 
-The kernels were tuned on H100 at Lightning's shape (chunk 128, head_dim 64, state 128), and they were not measured on B200 or B300. They only change the Mamba layers, the MoE and attention layers run as before. Each document is padded to the next chunk boundary, so a batch of many short documents scans more padded tokens than before.
+I tuned the kernels on H100 at Lightning's shape (chunk 128, head_dim 64, state 128), and I didn't measure them on B200 or B300. The recompute changes start at 4,096 tokens, so 1k and 2k at batch 1 don't gain from them. The scan outputs kept for the recompute take about 17 GiB at 49,152 tokens, so I stop keeping them past an eighth of the GPU memory, and by my calculation an 80 GB GPU would stop at about 28,000 tokens. The loss change applies to every model with Halo's fused loss, and it takes more transient memory up to 32,768 tokens. The reference row has no document boundaries, so the single scan doesn't show there, and many short documents scan more padding than before. A shape the kernels don't take runs upstream's einsums, and so does the state passing with an initial state or a final state that needs a gradient. The kernels gave the same bits over 12 passes, but Halo's causal convolution doesn't, on the base too, so a whole training run isn't repeatable bit for bit.
 
 ## Acknowledgment
 
