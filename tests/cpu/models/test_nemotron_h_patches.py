@@ -3,6 +3,7 @@
 reads differently from the release and both engines. ``in_proj`` is scaled up where a row must cross: at stock init a
 crossed boundary moves the logits by rounding alone."""
 
+import logging
 from types import ModuleType, SimpleNamespace
 
 import peft.tuners.tuners_utils as peft_tuners_utils
@@ -509,6 +510,27 @@ def test_the_gated_norm_keeps_upstreams_form_off_cuda(patched):
     hidden, gate = torch.randn(2, 5, 64), torch.randn(2, 5, 64)
     assert _NORM.forward is not _STOCK_ATTRIBUTES[(_NORM, "forward")]
     assert torch.equal(norm(hidden, gate), _STOCK_ATTRIBUTES[(_NORM, "forward")](norm, hidden, gate))
+
+
+@pytest.mark.parametrize(
+    ("intra_fits", "inter_fits", "warned"),
+    [(False, False, ["whole"]), (True, False, ["between chunks"]), (True, True, [])],
+)
+def test_the_warm_up_warns_of_a_shape_the_scan_kernels_refuse(monkeypatch, caplog, intra_fits, inter_fits, warned):
+    """The kernels run on CUDA only, so stand-ins take their place."""
+    monkeypatch.setattr(nemotron_h, "_intra_kernel_fits", lambda *_args: intra_fits)
+    monkeypatch.setattr(nemotron_h, "_inter_kernel_fits", lambda *_args: inter_fits)
+    monkeypatch.setattr(nemotron_h, "ssd_intra", lambda x, *_args: x)
+    monkeypatch.setattr(nemotron_h, "ssd_inter", lambda x, *_args: (x, None))
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda *_args: None)
+    shape = {"heads": 4, "head_dim": 16, "groups": 2, "state": 8, "chunk": 8, "norm_group": 16, "eps": 1e-5}
+    with caplog.at_level(logging.WARNING, logger=nemotron_h.__name__):
+        nemotron_h._warm_mixer_kernels(torch.device("cpu"), torch.float64, torch.float64, **shape)
+    messages = [record.getMessage() for record in caplog.records if record.name == nemotron_h.__name__]
+    assert len(messages) == len(warned)
+    for message, part in zip(messages, warned, strict=True):
+        assert f"einsum chain {part}" in message
+        assert "chunk_size 8, head_dim 16, 2 heads per group and state_size 8" in message
 
 
 def test_radio_layer_scale_trains_nothing_and_stays_in_the_checkpoint(patched):

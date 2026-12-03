@@ -374,10 +374,22 @@ def _warm_mixer_kernels(
     x, a = leaf(1, 2, chunk, heads, head_dim), leaf(1, 2, chunk, heads)
     B, C = leaf(1, 2, chunk, groups, state), leaf(1, 2, chunk, groups, state)
     outputs = []
-    if _intra_kernel_fits(x, heads // groups):
+    intra = _intra_kernel_fits(x, heads // groups)
+    inter = intra and _inter_kernel_fits(x, state)
+    if not inter and is_global_main_process():
+        logger.warning(
+            "Nemotron-H's Mamba scan runs on the einsum chain %s, slower than its Triton kernels, which do not take "
+            "chunk_size %d, head_dim %d, %d heads per group and state_size %d.",
+            "between chunks" if intra else "whole",
+            chunk,
+            head_dim,
+            heads // groups,
+            state,
+        )
+    if intra:
         acum = cumulative_decay(a)
         outputs.append(ssd_intra(x, a, acum, B, C))
-        if _inter_kernel_fits(x, state):
+        if inter:
             owner = torch.arange(2, device=device)
             outputs += [ssd_inter(x, a, acum, B, C, outputs[0], chunk_owner)[0] for chunk_owner in (None, owner)]
     if gate_dtype in (torch.float32, torch.bfloat16, torch.float16):
@@ -391,7 +403,7 @@ def _warm_mixer_kernels(
 
 def warm_nemotron_h_kernels(model: nn.Module) -> None:
     """Compile the scan and gated norm kernels each CUDA Mamba mixer of ``model`` runs, on a whole row and on
-    documents, so no step compiles one. Rank-local, no collective."""
+    documents, so no step compiles one, and warn of a mixer whose shape the scan's refuse. Rank-local, no collective."""
     if not torch.cuda.is_available():
         return
     with torch.autocast("cuda", enabled=False):
