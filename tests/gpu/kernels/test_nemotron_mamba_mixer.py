@@ -36,6 +36,8 @@ _IN_PROJ_SCALE = 50.0
 _ISOLATED = 2e-2
 _CROSSED = 1e-1
 _FP32_SCAN = 1e-5
+# A chunk and one token, and both sides of a chunk.
+_EDGE_DOCUMENTS = (1, 127, 128, 129, 257)
 # The norm kernel against upstream's fp32 body: summation order only, then the bf16 rounding of the gate's and the
 # weight's gradients.
 _FP32_NORM = 1e-6
@@ -224,6 +226,100 @@ def test_the_grouped_body_equals_upstreams(device: torch.device, stock_scan) -> 
         assert fro_rel_err(grads[key], reference_grad) <= bar, key
 
 
+def _scan_inputs(block, batch: int, tokens: int, device: torch.device) -> tuple[dict, dict]:
+    """Random inputs of the block's scan in fp32, every one a leaf, and its other arguments. The decay is mild, so a
+    state crosses a chunk."""
+    mixer = block.mixer
+    generator = torch.Generator(device=device).manual_seed(_SEED)
+
+    def rand(*shape):
+        return torch.randn(*shape, generator=generator, device=device)
+
+    heads, groups, state = mixer.num_heads, mixer.n_groups, mixer.ssm_state_size
+    inputs = {
+        "hidden_states": rand(batch, tokens, heads, mixer.head_dim),
+        "dt": rand(batch, tokens, heads) - 4.0,
+        "A": -rand(heads).abs() - 0.5,
+        "B": rand(batch, tokens, groups, state) * 0.3,
+        "C": rand(batch, tokens, groups, state) * 0.3,
+        "D": rand(heads),
+        "dt_bias": rand(heads) * 0.1,
+    }
+    arguments = {"chunk_size": mixer.chunk_size, "initial_states": None, "dt_softplus": True}
+    arguments |= {"dt_limit": (0.0, float("inf")), "return_final_states": False}
+    return {key: value.requires_grad_(True) for key, value in inputs.items()}, arguments
+
+
+def _leaves(inputs: dict, dtype: torch.dtype = torch.float32, rows=slice(None)) -> dict:
+    """Fresh leaves of the same values; a tensor of tokens keeps ``rows`` of them."""
+    return {
+        key: (value if value.dim() < 2 else value[:, rows]).detach().to(dtype, copy=True).requires_grad_(True)
+        for key, value in inputs.items()
+    }
+
+
+def test_the_kernels_equal_upstreams_at_fp64_in_a_batch(device: torch.device) -> None:
+    """Rows of several sequences, the last one short of a chunk: output and every input's gradient under a random
+    cotangent."""
+    inputs, arguments = _scan_inputs(_block(device), 3, 300, device)
+    cotangent = torch.randn(
+        3,
+        300,
+        *inputs["hidden_states"].shape[2:],
+        generator=torch.Generator(device=device).manual_seed(1),
+        device=device,
+    )
+    ours_inputs, reference_inputs = _leaves(inputs), _leaves(inputs, torch.float64)
+    ours = nemotron_h._document_chunk_scan(**ours_inputs, **arguments)
+    reference = _upstreams_scan_at_fp64(**reference_inputs, **arguments)
+    (ours * cotangent).sum().backward()
+    (reference * cotangent.double()).sum().backward()
+    assert "_SSDInterBackward" in _graph_names(ours)
+    assert fro_rel_err(ours, reference) <= _FP32_SCAN
+    for key, value in reference_inputs.items():
+        assert fro_rel_err(ours_inputs[key].grad, value.grad) <= _FP32_SCAN, key
+
+
+def test_a_loss_on_one_document_reaches_no_other(device: torch.device) -> None:
+    """The loss read on the first or on the last document: the others' inputs get an exact zero, and its own gets what
+    it gets alone. A document whose state overflows leaves the next one finite."""
+    inputs, arguments = _scan_inputs(_block(device), 1, sum(_EDGE_DOCUMENTS), device)
+    seq_idx = _seq_idx(_EDGE_DOCUMENTS, device)
+    for start, stop in (_spans(_EDGE_DOCUMENTS)[0], _spans(_EDGE_DOCUMENTS)[-1]):
+        row, alone = _leaves(inputs), _leaves(inputs, rows=slice(start, stop))
+        nemotron_h._document_chunk_scan(**row, **arguments, seq_idx=seq_idx)[:, start:stop].pow(2).sum().backward()
+        nemotron_h._document_chunk_scan(**alone, **arguments).pow(2).sum().backward()
+        for key in ("hidden_states", "dt", "B", "C"):
+            others = row[key].grad.clone()
+            own = others[:, start:stop].clone()
+            others[:, start:stop] = 0
+            assert not others.any(), f"{key} of another document"
+            assert fro_rel_err(own, alone[key].grad) <= _FP32_SCAN, key
+    broken = _leaves(inputs)
+    with torch.no_grad():
+        first = _spans(_EDGE_DOCUMENTS)[-2]
+        broken["hidden_states"][:, first[0] : first[1]] = 2.0**127
+        broken["dt"][:, first[0] : first[1]] = 10.0
+        output = nemotron_h._document_chunk_scan(**broken, **arguments, seq_idx=seq_idx)
+    assert not output[:, first[0] : first[1]].isfinite().all(), "the document did not overflow, so this tests nothing"
+    assert output[:, first[1] :].isfinite().all()
+
+
+def test_the_final_state_keeps_its_gradient(device: torch.device, stock_scan) -> None:
+    """A loss on the state past the last chunk reaches the inputs as through upstream's scan."""
+    inputs, arguments = _scan_inputs(_block(device), 1, 2 * 128, device)
+    arguments["return_final_states"] = True
+    results = []
+    for function in (stock_scan, nemotron_h._document_chunk_scan):
+        leaves = _leaves(inputs)
+        function(**leaves, **arguments)[1].pow(2).sum().backward()
+        results.append({key: value.grad for key, value in leaves.items() if value.grad is not None})
+    upstream, ours = results
+    assert upstream.keys() == ours.keys() and "hidden_states" in ours
+    for key, value in upstream.items():
+        assert fro_rel_err(ours[key], value) <= _FP32_SCAN, key
+
+
 def test_the_gated_norm_kernel_equals_upstreams(device: torch.device) -> None:
     """As the mixer calls it: the scan's fp32 output, a bf16 gate and weight; output and every gradient. The block's
     graph holds the kernel's backward."""
@@ -333,6 +429,21 @@ def run(ctx):
     )
     record_check(
         checks, "the_grouped_body_equals_upstreams", lambda: test_the_grouped_body_equals_upstreams(device, stock_scan)
+    )
+    record_check(
+        checks,
+        "the_kernels_equal_upstreams_at_fp64_in_a_batch",
+        lambda: test_the_kernels_equal_upstreams_at_fp64_in_a_batch(device),
+    )
+    record_check(
+        checks,
+        "a_loss_on_one_document_reaches_no_other",
+        lambda: test_a_loss_on_one_document_reaches_no_other(device),
+    )
+    record_check(
+        checks,
+        "the_final_state_keeps_its_gradient",
+        lambda: test_the_final_state_keeps_its_gradient(device, stock_scan),
     )
     record_check(
         checks, "the_gated_norm_kernel_equals_upstreams", lambda: test_the_gated_norm_kernel_equals_upstreams(device)

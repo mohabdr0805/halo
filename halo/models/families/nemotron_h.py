@@ -85,12 +85,25 @@ def _inter_kernel_fits(x: torch.Tensor, state_size: int) -> bool:
 
 
 def _grouped_chunk_scan(
-    hidden_states, dt, A, B, C, chunk_size, D, dt_bias, initial_states, dt_softplus, dt_limit, chunk_owner=None
+    hidden_states,
+    dt,
+    A,
+    B,
+    C,
+    chunk_size,
+    D,
+    dt_bias,
+    initial_states,
+    dt_softplus,
+    dt_limit,
+    chunk_owner=None,
+    state_grad=False,
 ):
     """Upstream's chunk scan, with the state contractions per group, as a group's heads share B and C and upstream
     copies them per head. Letters as upstream's: batch, chunk, l and s positions in a chunk, head, p head_dim, n state;
     g a group and q a head within it. With ``chunk_owner``, each chunk's document in a row of one, no state crosses
-    from one document to the next. Returns the output and the state past the last chunk."""
+    from one document to the next. Returns the output and the state past the last chunk, which the kernels give no
+    gradient: with ``state_grad`` the eager passing runs."""
     batch, length, heads, head_dim = hidden_states.shape
     groups, state_size = B.shape[2:]
     heads_per_group = heads // groups
@@ -116,7 +129,7 @@ def _grouped_chunk_scan(
     kernels = _intra_kernel_fits(x, heads_per_group)
     acum = cumulative_decay(A) if kernels else None
     y_diag = ssd_intra(x, A, acum, B, C) if kernels else None
-    if kernels and initial_states is None and _inter_kernel_fits(x, state_size):
+    if kernels and initial_states is None and not state_grad and _inter_kernel_fits(x, state_size):
         y, final_state = ssd_inter(x, A, acum, B, C, y_diag, chunk_owner)
         output = y.reshape(batch, -1, heads, head_dim) + residual
         return (output[:, :length] if pad_size > 0 else output), final_state
@@ -211,7 +224,14 @@ def _document_chunk_scan(
                 )
             return _scan_documents(layout, hidden_states, dt, A, B, C, initial_states=None, **scan_arguments)
         output, final_state = _grouped_chunk_scan(
-            hidden_states, dt, A, B, C, initial_states=initial_states, **scan_arguments
+            hidden_states,
+            dt,
+            A,
+            B,
+            C,
+            initial_states=initial_states,
+            state_grad=return_final_states and torch.is_grad_enabled(),
+            **scan_arguments,
         )
     return (output, final_state) if return_final_states else output
 

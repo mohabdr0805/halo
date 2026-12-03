@@ -55,7 +55,7 @@ def _pass_fwd(
     for c in range(0, chunks):
         if OWNED and c > 0:
             same = tl.load(owner_ptr + c) == tl.load(owner_ptr + c - 1)
-            state = state * same.to(tl.float32)
+            state = tl.where(same, state, 0.0)  # not a product: 0 * inf would cross
         tl.store(hin_ptr + ((b * (chunks + 1) + c) * H + h) * PN + r, state)
         decay = tl.exp(tl.load(acum_ptr + ((b * chunks + c) * L + L - 1) * H + h).to(tl.float32))
         state = state * decay + tl.load(s_ptr + ((b * chunks + c) * H + h) * PN + r)
@@ -150,7 +150,7 @@ def _pass_bwd(
         c = chunks - 1 - i
         if OWNED and c < chunks - 1:
             same = tl.load(owner_ptr + c + 1) == tl.load(owner_ptr + c)
-            grad = grad * same.to(tl.float32)
+            grad = tl.where(same, grad, 0.0)
         tl.store(ds_ptr + ((b * chunks + c) * H + h) * PN + r, grad)
         decay = tl.exp(tl.load(acum_ptr + ((b * chunks + c) * L + L - 1) * H + h).to(tl.float32))
         hin = tl.load(hin_ptr + ((b * (chunks + 1) + c) * H + h) * PN + r)
