@@ -12,8 +12,8 @@ from torch.autograd.function import once_differentiable
 
 # Rows of l (or s) per block, warps, and the dot's precision ("ieee": plain fp32, no TF32).
 _BL, _WARPS, _PREC = 32, 4, "ieee"
-# The fused dG and dA kernel, best of a sweep on H100 (2, 4, 8 warps x 1, 2, 3 stages) at 2k, 8k and 32k tokens.
-_DGDA_WARPS, _DGDA_STAGES = 2, 3
+# The fused dG and dA kernel, best of a sweep on H200 (1, 2, 4, 8 warps x 1, 2, 3 stages) at 8k and 49k tokens.
+_DGDA_WARPS, _DGDA_STAGES = 1, 1
 
 
 @triton.jit
@@ -86,10 +86,8 @@ def _dgda_kernel(
     lb = tl.program_id(2)
     rl = lb * BL + tl.arange(0, BL)
     rp = tl.arange(0, P)
-    rb = tl.arange(0, BL)
     rq = tl.arange(0, HPG)
     g_off = bc * sg_bc + g * sg_g
-    before = (rb[:, None] < rb[None, :]).to(tl.float32)  # before[s, k] = s < k: Q @ before sums each row past k
     carry = tl.zeros((HPG, BL), dtype=tl.float32)  # row q: head q's carry
     for sb in range(0, lb + 1):
         rs = sb * BL + tl.arange(0, BL)
@@ -105,9 +103,9 @@ def _dgda_kernel(
             qq = d * gt
             mine = rq[:, None] == q
             c = tl.sum(tl.where(mine, carry, 0.0), axis=0)
-            r = c[:, None] + tl.dot(qq, before, input_precision=PREC)  # sum over s' < k of Q[l, s'], k in this block
-            part = tl.sum(tl.where(rl[:, None] >= rs[None, :], r, 0.0), axis=0)
-            tl.store(part_ptr + (bc * (L // BL) + lb) * L * sa_l + rs * sa_l + h, part)
+            r = c[:, None] + tl.cumsum(qq, axis=1)  # sum over s' <= s of Q[l, s'], what k = s + 1 reads
+            part = tl.sum(tl.where(rl[:, None] > rs[None, :], r, 0.0), axis=0)
+            tl.store(part_ptr + (bc * (L // BL) + lb) * L * sa_l + (rs + 1) * sa_l + h, part, mask=rs + 1 < L)
             carry += tl.where(mine, tl.sum(qq, axis=1)[None, :], 0.0)
         tl.store(dg_ptr + g_off + rl[:, None] * L + rs[None, :], acc)
 
