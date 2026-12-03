@@ -38,6 +38,7 @@ _COMPOSITE = TINY_MOE_VLM_FAMILIES["nemotron_h_omni"]
 _MIXER = nemotron_modeling.NemotronHMamba2Mixer
 _SCALE = radio_modeling.RadioLayerScale
 _NORM = nemotron_modeling.NemotronHRMSNormGated
+_BLOCK = nemotron_modeling.NemotronHBlock
 # The module's attributes as a fresh process holds them; workers collect before any test runs a patch.
 _STOCK_ATTRIBUTES = {
     (nemotron_modeling, "mamba2_chunk_scan"): nemotron_modeling.mamba2_chunk_scan,
@@ -45,6 +46,7 @@ _STOCK_ATTRIBUTES = {
     (_MIXER, "__init__"): _MIXER.__init__,
     (_MIXER, "forward"): _MIXER.forward,
     (_NORM, "forward"): _NORM.forward,
+    (_BLOCK, "forward"): _BLOCK.forward,
     (_SCALE, "__init__"): _SCALE.__init__,
     (peft_tuners_utils, "_check_lora_target_modules_mamba"): peft_tuners_utils._check_lora_target_modules_mamba,
 }
@@ -613,6 +615,7 @@ def test_the_patches_apply_once(stock):
         _MIXER.forward,
         _MIXER.__init__,
         _NORM.forward,
+        _BLOCK.forward,
         _SCALE.__init__,
         peft_tuners_utils._check_lora_target_modules_mamba,
     )
@@ -621,6 +624,7 @@ def test_the_patches_apply_once(stock):
         _MIXER.forward,
         _MIXER.__init__,
         _NORM.forward,
+        _BLOCK.forward,
         _SCALE.__init__,
         peft_tuners_utils._check_lora_target_modules_mamba,
     ) == patched

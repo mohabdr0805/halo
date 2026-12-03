@@ -23,6 +23,7 @@ from halo.models.attention.tensor_memo import TensorMemo
 from halo.models.gradient_checkpointing import patch_layer_forward
 from halo.models.kernel_warmups import register_kernel_warmup
 from halo.models.row_documents import row_documents
+from halo.models.unread_projection import unread_projections
 from halo.models.upstream.conversion_overrides import NEMOTRON_H_COMPOSITE_CLASS
 from halo.models.upstream.upstream_guard import verify_upstream_parameters
 from halo.runtime.ranks import is_global_main_process
@@ -287,6 +288,29 @@ def _patch_gated_norm() -> None:
     patch_layer_forward(norm_cls, forward)
 
 
+def _last_projections(mixer: nn.Module) -> tuple[nn.Module | None, ...]:
+    """Every projection that feeds the block's output alone: a Mamba, attention or MoE mixer's, EP-wrapped or not."""
+    shared = getattr(mixer, "shared_experts", None)
+    return (
+        getattr(mixer, "out_proj", None),
+        getattr(mixer, "o_proj", None),
+        getattr(shared, "down_proj", None),
+        getattr(mixer, "fc2_latent_proj", None),
+    )
+
+
+def _patch_block() -> None:
+    block_cls = nemotron_modeling.NemotronHBlock
+    original_forward = block_cls.forward
+
+    @functools.wraps(original_forward)
+    def forward(self, *args, **kwargs):
+        with unread_projections(self, _last_projections(self.mixer)):
+            return original_forward(self, *args, **kwargs)
+
+    patch_layer_forward(block_cls, forward)
+
+
 def _mixer_layouts(model: nn.Module) -> set[tuple]:
     """What decides the kernels a CUDA Mamba mixer of ``model`` compiles: its device, the gate's dtype (its conv's,
     which never takes an adapter), the norm weight's dtype, and its shape."""
@@ -442,6 +466,7 @@ def apply_nemotron_h_patches() -> None:
     nemotron_modeling.mamba2_split_conv1d_scan_combined = _no_fused_scan
     _patch_mamba_mixer()
     _patch_gated_norm()
+    _patch_block()
     _patch_radio_layer_scale()
     _patch_peft_mamba_target_check(peft_mamba_check)
     register_kernel_warmup(warm_nemotron_h_kernels)
