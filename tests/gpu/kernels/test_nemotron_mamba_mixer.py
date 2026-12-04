@@ -285,6 +285,31 @@ def test_the_kernels_equal_upstreams_at_fp64_in_a_batch(device: torch.device) ->
         assert fro_rel_err(ours_inputs[key].grad, value.grad) <= _FP32_SCAN, key
 
 
+def test_the_intra_kernel_steps_over_a_one_chunk_batch(device: torch.device) -> None:
+    """Two rows of one chunk each, whose chunk dim has stride 0: still contiguous, so the kernel reads them as they
+    are, and the output and gradients must equal those of the same rows with the usual strides, bit for bit."""
+    generator = torch.Generator(device=device).manual_seed(2)
+    batch, length, heads, groups, head_dim, state = 2, 128, 8, 2, 64, 32
+
+    def rand(*shape: int) -> torch.Tensor:
+        return torch.randn(*shape, generator=generator, device=device)
+
+    x, dy = rand(batch, length, heads, head_dim), rand(batch, length, heads, head_dim)
+    a = -rand(batch, 1, length, heads).abs() * 0.1
+    B, C = rand(batch, 1, length, groups, state), rand(batch, 1, length, groups, state)
+    shape, flat = (batch, 1, length, heads, head_dim), (length * heads * head_dim, 0, heads * head_dim, head_dim, 1)
+    results = []
+    for strided in (False, True):
+        leaves = [t.clone().requires_grad_(True) for t in (x, a, B, C)]
+        rows = leaves[0].as_strided(shape, flat) if strided else leaves[0].reshape(shape)
+        cotangent = dy.as_strided(shape, flat) if strided else dy.reshape(shape)
+        assert rows.is_contiguous() and cotangent.is_contiguous()
+        out = ssd_intra.ssd_intra(rows, leaves[1], ssd_intra.cumulative_decay(leaves[1]), leaves[2], leaves[3])
+        results.append([out.reshape(-1), *torch.autograd.grad(out, leaves, cotangent)])
+    for usual, strided in zip(*results, strict=True):
+        assert torch.equal(usual, strided)
+
+
 def test_the_edge_kernels_equal_the_eager_ends(device: torch.device) -> None:
     """The scan's input, its output and their gradients against the eager fp32 ops they replace, on a bf16 slice read
     through its stride: bit for bit, but for the order of the sum over a head in dt's gradient."""
@@ -504,6 +529,11 @@ def run(ctx):
         checks,
         "the_kernels_equal_upstreams_at_fp64_in_a_batch",
         lambda: test_the_kernels_equal_upstreams_at_fp64_in_a_batch(device),
+    )
+    record_check(
+        checks,
+        "the_intra_kernel_steps_over_a_one_chunk_batch",
+        lambda: test_the_intra_kernel_steps_over_a_one_chunk_batch(device),
     )
     record_check(
         checks, "the_edge_kernels_equal_the_eager_ends", lambda: test_the_edge_kernels_equal_the_eager_ends(device)

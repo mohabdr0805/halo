@@ -98,12 +98,17 @@ def _dgda_kernel(
         tl.store(dg_ptr + g_off + rl[:, None] * L + rs[None, :], acc)
 
 
+def _bc(t: torch.Tensor) -> int:
+    # The step of the flattened batch and chunk index in a contiguous t: the stride of a dim of size 1 can be anything.
+    return t[0, 0].numel()
+
+
 def _apply(v: torch.Tensor, acum: torch.Tensor, G: torch.Tensor, transpose: bool) -> torch.Tensor:
     batch, chunks, length, heads, head_dim = v.shape
     out = torch.empty_like(v)
     _apply_kernel[(batch * chunks, heads, length // _BL)](
         v, acum, G, out, heads // G.shape[2],
-        v.stride(1), v.stride(2), v.stride(3), acum.stride(1), acum.stride(2), G.stride(1), G.stride(2),
+        _bc(v), v.stride(2), v.stride(3), _bc(acum), acum.stride(2), _bc(G), G.stride(2),
         L=length, P=head_dim, BL=_BL, PREC=_PREC, TRANSPOSE=transpose, num_warps=_WARPS, num_stages=_STAGES,
     )  # fmt: skip
     return out
@@ -132,7 +137,7 @@ class _SSDIntra(torch.autograd.Function):
         part = torch.zeros(batch * chunks, length // _BL, length, heads, device=x.device, dtype=torch.float32)
         _dgda_kernel[(batch * chunks, G.shape[2], length // _BL)](
             dy, x, acum, G, dG, part,
-            x.stride(1), x.stride(2), x.stride(3), acum.stride(1), acum.stride(2), G.stride(1), G.stride(2),
+            _bc(x), x.stride(2), x.stride(3), _bc(acum), acum.stride(2), _bc(G), G.stride(2),
             L=length, P=x.shape[-1], BL=_BL, HPG=hpg, PREC=_PREC, num_warps=_DGDA_WARPS, num_stages=_DGDA_STAGES,
         )  # fmt: skip
         return dx, part.sum(1).view(acum.shape), None, dG
