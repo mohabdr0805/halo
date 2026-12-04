@@ -7,8 +7,10 @@ from collections.abc import Callable
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+from transformers.activations import ReLUSquaredActivation
 
 from halo.distributed.expert_parallel.moe_layer.shared_experts_layer import EPGroupLimitedMoELayerBase
+from halo.kernels.relu2 import Relu2
 from halo.models.moe.family_specs import NEMOTRON_H
 
 
@@ -29,6 +31,9 @@ class EPNemotronHMoELayer(EPGroupLimitedMoELayerBase):
         return experts.up_proj.shape[2]
 
     def _adopt_expert_compute(self, original_layer: nn.Module, experts: nn.Module) -> None:
+        for mlp in (experts, getattr(self, self._shared_expert_attr)):
+            if isinstance(getattr(mlp, "act_fn", None), ReLUSquaredActivation):
+                mlp.act_fn = Relu2()
         super()._adopt_expert_compute(original_layer, experts)
         self.fc1_latent_proj = original_layer.fc1_latent_proj
         self.fc2_latent_proj = original_layer.fc2_latent_proj

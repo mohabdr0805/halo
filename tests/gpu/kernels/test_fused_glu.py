@@ -10,6 +10,7 @@ from typing import NamedTuple
 from unittest.mock import patch
 
 import torch
+from transformers.activations import ReLUSquaredActivation
 
 from halo.kernels import fused_glu
 from halo.kernels.fused_glu import (
@@ -20,6 +21,7 @@ from halo.kernels.fused_glu import (
     silu_mul_eager,
     silu_then_clamp_mul_eager,
 )
+from halo.kernels.relu2 import Relu2
 from tests.common.harness import gpu_test_main, record_check
 from tests.common.numerics import max_abs_rel_err
 from tests.common.rank_log import log
@@ -291,6 +293,23 @@ def test_large_numel_int64_offset():
     _check_clamped(GPTOSS, n, torch.bfloat16, LIMIT, 5e-2)
 
 
+def test_relu2_is_the_stock_module_bit_for_bit(autocast):
+    """Over every bf16 value, with gradients drawn from all of them: a backward without torch's threshold returns a -0
+    or a NaN where x <= 0."""
+    generator = torch.Generator(device="cuda").manual_seed(0)
+    values = torch.arange(-(2**15), 2**15, dtype=torch.int16, device="cuda").view(torch.bfloat16)
+    grad = values[torch.randint(0, values.numel(), (8, values.numel()), generator=generator, device="cuda")]
+    results = []
+    for act in (ReLUSquaredActivation(), Relu2()):
+        x = values.expand(8, -1).clone().requires_grad_(True)
+        with torch.autocast("cuda", dtype=torch.bfloat16, enabled=autocast):
+            out = act(x).to(torch.bfloat16)
+        results.append((out.detach(), *torch.autograd.grad(out, x, grad)))
+    for stock, ours in zip(*results, strict=True):
+        assert torch.equal(stock.isnan(), ours.isnan())
+        assert torch.equal(stock.nan_to_num(0.0).view(torch.int16), ours.nan_to_num(0.0).view(torch.int16))
+
+
 @gpu_test_main(exact_world_size=1, prefix="fused_glu", partial_state=False)
 def run(ctx) -> dict:
     checks: dict[str, bool] = {}
@@ -343,6 +362,12 @@ def run(ctx) -> dict:
         "up_plus_one_is_all_that_separates_the_two_pre_activation_variants",
         test_up_plus_one_is_all_that_separates_the_two_pre_activation_variants,
     )
+    for autocast in (False, True):
+        record_check(
+            checks,
+            f"relu2_is_the_stock_module_bit_for_bit[autocast={autocast}]",
+            lambda: test_relu2_is_the_stock_module_bit_for_bit(autocast),
+        )
     record_check(checks, "one_compile_serves_every_row_count", test_one_compile_serves_every_row_count)
     record_check(
         checks, "the_switch_runs_every_combine_eagerly_on_cuda", test_the_switch_runs_every_combine_eagerly_on_cuda
