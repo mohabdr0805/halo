@@ -11,6 +11,8 @@ import triton
 import triton.language as tl
 from torch.autograd.function import once_differentiable
 
+from halo.kernels.ssd_edges import dense_rows
+
 # Rows per block, warps, the dot's precision, and the state elements per program of the passing kernels.
 _BL, _WARPS, _PREC, _BLK = 32, 4, "ieee", 1024
 # Stages of the three kernels that sum a chunk's rows into a state or a group's heads into dB: the best of a sweep on
@@ -65,13 +67,13 @@ def _pass_fwd(
     tl.store(hin_ptr + ((b * (chunks + 1) + chunks) * H + h) * PN + r, state)
 
 
-@triton.jit(do_not_specialize=["chunks"])
+@triton.jit(do_not_specialize=["chunks", "s_row"])
 def _out_fwd(
-    c_ptr, acum_ptr, hin_ptr, ydiag_ptr, y_ptr, chunks,
+    c_ptr, acum_ptr, hin_ptr, ydiag_ptr, hs_ptr, d_ptr, y_ptr, chunks, s_row,
     L: tl.constexpr, H: tl.constexpr, G: tl.constexpr, P: tl.constexpr, N: tl.constexpr, BL: tl.constexpr,
-    PREC: tl.constexpr,
+    PREC: tl.constexpr, SKIP: tl.constexpr,
 ):  # fmt: skip
-    # y[l, p] = y_diag[l, p] + exp(a[l]) sum_n C[l, n] hin[p, n]
+    # y[l, p] = y_diag[l, p] + exp(a[l]) sum_n C[l, n] hin[p, n], plus D * hidden[l, p] with SKIP
     bc = tl.program_id(0).to(tl.int64)
     h = tl.program_id(1)
     rl = tl.program_id(2) * BL + tl.arange(0, BL)
@@ -86,7 +88,11 @@ def _out_fwd(
         ck = tl.load(c_ptr + ((bc * L + rl[None, :]) * G + g) * N + rk[:, None])
         yt += tl.dot(hk, ck, input_precision=PREC)
     offs = ((bc * L + rl[None, :]) * H + h) * P + rp[:, None]
-    tl.store(y_ptr + offs, tl.load(ydiag_ptr + offs) + yt * e[None, :])
+    y = tl.load(ydiag_ptr + offs) + yt * e[None, :]
+    if SKIP:  # a product of two bf16 is exact in fp32, so a fused multiply-add rounds as the eager sum
+        hs = tl.load(hs_ptr + (bc * L + rl[None, :]) * s_row + h * P + rp[:, None]).to(tl.float32)
+        y += tl.load(d_ptr + h) * hs
+    tl.store(y_ptr + offs, y)
 
 
 @triton.jit
@@ -218,7 +224,7 @@ def _dims(x: torch.Tensor, B: torch.Tensor) -> dict:
 
 class _SSDInter(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, x, a, acum, B, C, y_diag, owner):
+    def forward(ctx, x, a, acum, B, C, y_diag, owner, residual, hidden, D):
         batch, chunks, length, heads, head_dim = x.shape
         groups, state = B.shape[3:]
         pn = head_dim * state
@@ -236,9 +242,13 @@ class _SSDInter(torch.autograd.Function):
         del s
         y = torch.empty_like(x)
         out = dims | {"BL": _OUT_BL}
+        skip = hidden is not None
+        flat, D = (dense_rows(hidden), D.float().contiguous()) if skip else (y_diag, y_diag)
         _out_fwd[(batch * chunks, heads, length // _OUT_BL)](
-            C, acum, hin, y_diag, y, chunks, **out, num_warps=_OUT_WARPS, num_stages=_OUT_STAGES
-        )
+            C, acum, hin, y_diag, flat, D, y, chunks, flat.stride(0), **out, SKIP=skip,
+            num_warps=_OUT_WARPS, num_stages=_OUT_STAGES,
+        )  # fmt: skip
+        ctx.residual_shape = None if residual is None else residual.shape
         ctx.save_for_backward(x, acum, B, C, hin, owner)
         final = hin[:, -1].clone()
         ctx.mark_non_differentiable(final)
@@ -282,7 +292,8 @@ class _SSDInter(torch.autograd.Function):
         # passing's. So d/da[k] = sum_{l >= k} r[l] + sum_{l < k} w[l] + the passing's: the two sums of w that the
         # suffix form subtracts cancel, so the prefix is shifted, never taken as cumsum(w) - w.
         da = dacum.flip(2).cumsum(2).flip(2) + F.pad(w.cumsum(2)[:, :, :-1], (0, 0, 1, 0))
-        return dx, da + dlast.sum(-1)[:, :, None], None, dB, dC, dy, None
+        dresidual = None if ctx.residual_shape is None else dy.view(ctx.residual_shape)
+        return dx, da + dlast.sum(-1)[:, :, None], None, dB, dC, dy, None, dresidual, None, None
 
 
 def ssd_inter(
@@ -293,13 +304,19 @@ def ssd_inter(
     C: torch.Tensor,
     y_diag: torch.Tensor,
     chunk_owner: torch.Tensor | None = None,
+    skip: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """``x [b, c, l, h, p]`` (dt applied), ``a [b, c, l, h]`` (A * dt), its ``cumulative_decay``, ``B`` and
     ``C [b, c, l, g, n]``, fp32, from a zero state: the inter-chunk output of upstream's chunk scan, added to the
     intra-chunk one ``y_diag [b, c, l, h, p]``, and the final state ``[b, h, p, n]`` (no gradient). ``chunk_owner
-    [c]``, for a row of one, names each chunk's document. Each chunk's state is
+    [c]``, for a row of one, names each chunk's document. ``skip``, the ``(residual, hidden, D)`` of
+    :func:`halo.kernels.ssd_edges.scan_in` over the same rows: the output is then the scan's, plus ``D * hidden`` read in
+    hidden's own dtype, and the residual takes its gradient. Each chunk's state is
     ``S[c] = sum_l exp(A_cum[c, -1] - A_cum[c, l]) x[c, l]^T B[c, l]``, the state entering each chunk
     ``H[c + 1] = exp(A_cum[c, -1]) H[c] + S[c]``, and its read-out ``y[c, l] = exp(A_cum[c, l]) C[c, l] H[c]^T``.
     Upstream joins the chunks with a ``[chunks, chunks]`` decay product per head, quadratic in the chunks, and its
     einsums copy their permuted operands."""
-    return _SSDInter.apply(x, a, acum, B, C, y_diag, chunk_owner)
+    residual, hidden, D = skip or (None, None, None)
+    if skip is not None:
+        hidden, D = hidden.detach(), D.detach()
+    return _SSDInter.apply(x, a, acum, B, C, y_diag, chunk_owner, residual, hidden, D)

@@ -312,23 +312,33 @@ def test_the_intra_kernel_steps_over_a_one_chunk_batch(device: torch.device) -> 
 
 def test_the_edge_kernels_equal_the_eager_ends(device: torch.device) -> None:
     """The scan's input, its output and their gradients against the eager fp32 ops they replace, on a bf16 slice read
-    through its stride: bit for bit, but for the order of the sum over a head in dt's gradient."""
+    through its stride, the output's ``D * hidden`` added by the inter-chunk read-out: bit for bit, but for the order of
+    the sum over a head in dt's gradient."""
     generator = torch.Generator(device=device).manual_seed(_SEED)
-    heads, head_dim, tokens = 64, 64, 1024
+    heads, head_dim, tokens, chunk, groups, state = 64, 64, 1024, 128, 8, 128
     wide = torch.randn(1, tokens, heads * head_dim + 96, generator=generator, device=device, dtype=torch.bfloat16)
     hidden = wide[..., : heads * head_dim].view(1, tokens, heads, head_dim).requires_grad_(True)
     dt = torch.rand(1, tokens, heads, generator=generator, device=device).requires_grad_(True)
     D = torch.randn(heads, generator=generator, device=device, dtype=torch.bfloat16).requires_grad_(True)
-    y = torch.randn(1, tokens, heads, head_dim, generator=generator, device=device)
+    chunks = (1, tokens // chunk, chunk)
+    a = -torch.rand(*chunks, heads, generator=generator, device=device) * 0.1
+    B, C = (torch.randn(*chunks, groups, state, generator=generator, device=device) for _ in range(2))
+    y_diag = torch.randn(*chunks, heads, head_dim, generator=generator, device=device)
+    acum = ssd_intra.cumulative_decay(a)
     cotangents = [torch.randn(1, tokens, heads, head_dim, generator=generator, device=device) for _ in range(2)]
+
+    def scan(scan_input, skip=None):
+        y, _ = ssd_inter.ssd_inter(scan_input.view(*chunks, heads, head_dim), a, acum, B, C, y_diag, None, skip)
+        return y.view(scan_input.shape)
 
     def eager():
         hidden32 = hidden.float()
-        return hidden32 * dt[..., None], y + D[..., None] * hidden32
+        scan_input = hidden32 * dt[..., None]
+        return scan_input, scan(scan_input) + D[..., None] * hidden32
 
     def kernels():
         scan_input, residual = ssd_edges.scan_in(hidden, dt, D)
-        return scan_input, ssd_edges.scan_out(y, residual, hidden, D)
+        return scan_input, scan(scan_input, (residual, hidden, D))
 
     results = []
     for function in (eager, kernels):

@@ -18,7 +18,7 @@ from torch import nn
 
 from halo.kernels.gated_group_norm import gated_group_rms_norm
 from halo.kernels.ssd_edges import DTYPES as _EDGE_DTYPES
-from halo.kernels.ssd_edges import scan_in, scan_out
+from halo.kernels.ssd_edges import scan_in
 from halo.kernels.ssd_inter import ssd_inter
 from halo.kernels.ssd_intra import cumulative_decay, ssd_intra
 from halo.models.attention.tensor_memo import TensorMemo
@@ -169,11 +169,11 @@ def _grouped_chunk_scan(
     acum = cumulative_decay(A) if kernels else None
     y_diag = ssd_intra(x, A, acum, B, C) if kernels else None
     if fused:
-        y, final_state = ssd_inter(x, A, acum, B, C, y_diag, chunk_owner)
-        if edges:
-            output = scan_out(y.reshape(batch, -1, heads, head_dim), residual, hidden_states, D)
-        else:
-            output = y.reshape(batch, -1, heads, head_dim) + residual
+        skip = (residual, hidden_states, D) if edges else None
+        y, final_state = ssd_inter(x, A, acum, B, C, y_diag, chunk_owner, skip)
+        output = y.reshape(batch, -1, heads, head_dim)
+        if not edges:
+            output = output + residual
         return (output[:, :length] if pad_size > 0 else output), final_state
     A = A.permute(0, 3, 1, 2)
     A_cumsum = torch.cumsum(A, dim=-1)
@@ -418,7 +418,8 @@ def _warm_mixer_kernels(
     if inter and gate_dtype in _EDGE_DTYPES:  # the scan's two ends, on the conv's dtype
         hidden, dt = leaf(1, 2 * chunk, heads, head_dim, dtype=gate_dtype), leaf(1, 2 * chunk, heads)
         scan_input, residual = scan_in(hidden, dt, leaf(heads))
-        outputs.append(scan_out(scan_input, residual, hidden, leaf(heads)))
+        skip = (residual, hidden, leaf(heads))
+        outputs.append(ssd_inter(scan_input.view(x.shape), a, acum, B, C, outputs[0], None, skip)[0])
     if gate_dtype in (torch.float32, torch.bfloat16, torch.float16):
         features = heads * head_dim
         scan_output, gate = leaf(2 * chunk, features), leaf(2 * chunk, features, dtype=gate_dtype)
