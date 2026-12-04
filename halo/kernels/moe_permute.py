@@ -233,7 +233,7 @@ class MoEUnreadExpertOutput(torch.autograd.Function):
     @staticmethod
     def forward(ctx, h, bank, offs, weights, sorted_token_idx, n_out):
         ctx.save_for_backward(h, bank, offs, weights.contiguous(), sorted_token_idx.contiguous())
-        return h.new_empty(()).expand(n_out, bank.shape[-1])
+        return h.new_zeros(()).expand(n_out, bank.shape[-1])
 
     @staticmethod
     def backward(ctx, grad_out):

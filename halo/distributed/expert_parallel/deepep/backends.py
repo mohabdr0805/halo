@@ -400,7 +400,7 @@ class _ElasticBackend(DeepEPBackend):
             return t.contiguous()
         hidden, rows = self._d.hidden_dim, (t.shape[0], self._padded_hidden)
         whole = t.untyped_storage().nbytes() == math.prod(rows) * t.element_size()
-        if whole and t.stride() == (self._padded_hidden, 1):
+        if whole and t.storage_offset() == 0 and t.stride() == (self._padded_hidden, 1):
             return t.as_strided(rows, t.stride())
         out = t.new_empty((*t.shape[:-1], self._padded_hidden))
         out[..., :hidden].copy_(t)

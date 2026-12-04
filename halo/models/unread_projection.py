@@ -10,6 +10,7 @@ from collections.abc import Iterable, Iterator
 import torch
 import torch.nn.functional as F
 from torch import nn
+from torch.autograd.function import once_differentiable
 from torch.nn.modules import module as torch_module
 
 from halo.models.gradient_checkpointing import active_recompute_scope
@@ -33,6 +34,7 @@ class _UnreadLinear(torch.autograd.Function):
         return _zero(x.device, x.dtype).expand(*x.shape[:-1], weight.shape[0])
 
     @staticmethod
+    @once_differentiable
     def backward(ctx, grad):
         x, weight = ctx.saved_tensors
         flat = grad.reshape(-1, grad.shape[-1])

@@ -3,6 +3,7 @@
 import torch
 import triton
 import triton.language as tl
+from torch.autograd.function import once_differentiable
 from transformers.activations import ReLUSquaredActivation
 
 from halo.kernels.fused_glu import fused_glu_enabled
@@ -38,6 +39,7 @@ class _Relu2(torch.autograd.Function):
         return _launch(x)
 
     @staticmethod
+    @once_differentiable
     def backward(ctx, grad: torch.Tensor) -> torch.Tensor:
         return _launch(*ctx.saved_tensors, grad)
 
