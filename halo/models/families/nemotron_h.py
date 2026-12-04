@@ -5,7 +5,6 @@ forward, are set at import."""
 
 import functools
 import logging
-from contextvars import ContextVar
 from types import ModuleType
 from typing import NamedTuple
 
@@ -17,18 +16,16 @@ import transformers.models.nemotron_h_omni.modeling_nemotron_h_omni as omni_mode
 import transformers.models.radio.modeling_radio as radio_modeling
 from torch import nn
 
-from halo.hardware import device_total_bytes
 from halo.kernels.gated_group_norm import gated_group_rms_norm
 from halo.kernels.ssd_edges import DTYPES as _EDGE_DTYPES
 from halo.kernels.ssd_edges import scan_in, scan_out
 from halo.kernels.ssd_inter import ssd_inter
 from halo.kernels.ssd_intra import cumulative_decay, ssd_intra
-from halo.models.attention.layout import LINEAR_ATTENTION_LAYER_TYPE
 from halo.models.attention.tensor_memo import TensorMemo
-from halo.models.gradient_checkpointing import active_recompute_scope, patch_layer_forward
+from halo.models.gradient_checkpointing import patch_layer_forward
 from halo.models.kernel_warmups import register_kernel_warmup
 from halo.models.row_documents import row_documents
-from halo.models.unread_projection import MIN_TOKENS, unread_projections
+from halo.models.unread_projection import unread_projections
 from halo.models.upstream.conversion_overrides import NEMOTRON_H_COMPOSITE_CLASS
 from halo.models.upstream.upstream_guard import verify_upstream_parameters
 from halo.runtime.ranks import is_global_main_process
@@ -108,23 +105,6 @@ def _edge_kernels_fit(hidden_states, D, chunk_size, state_size, groups, plain: b
     return _intra_kernel_fits(chunked, heads // groups) and _inter_kernel_fits(chunked, state_size)
 
 
-# The part of the device that the scan outputs kept for a recompute may take, over every Mamba layer of the tower.
-_REPLAY_SHARE = 1 / 8
-_mamba_layers: ContextVar[int] = ContextVar("nemotron_h_mamba_layers", default=0)
-
-
-def _replay_slot(x: torch.Tensor) -> dict | None:
-    """Where a reentrant checkpoint's first pass leaves the scan's output for its recompute, ``None`` outside one."""
-    scope, layers = active_recompute_scope(), _mamba_layers.get()
-    if scope is None or scope.is_spent or not layers or x.shape[:3].numel() < MIN_TOKENS:
-        return None
-    if layers * x.nbytes > _REPLAY_SHARE * (device_total_bytes(str(x.device)) or 0):
-        return None
-    if not scope.is_reentrant_recompute and (torch.is_grad_enabled() or not scope.grad_enabled):
-        return None
-    return scope.slot(_grouped_chunk_scan, "scan")
-
-
 def _passed_states(states: torch.Tensor, decays: torch.Tensor, previous: torch.Tensor) -> torch.Tensor:
     """The state entering each chunk and the one past the last, from each chunk's own state and total log decay."""
     decay_chunk = nemotron_modeling.segment_sum(F.pad(decays, (1, 0)))
@@ -183,23 +163,17 @@ def _grouped_chunk_scan(
     chunks = x.shape[1]
     kernels = _intra_kernel_fits(x, heads_per_group)
     fits = kernels and initial_states is None and _inter_kernel_fits(x, state_size)
-    # Taken with or without a replay to make, as the recompute reads the slots in the first pass's order.
-    slot = _replay_slot(x) if fits else None
     fused = fits and not state_grad
     if edges and not fused:
         raise RuntimeError("The scan's edge kernels ran without its own: the residual holds no value.")
-    replay = slot.get("y") if fused and slot is not None else None
     acum = cumulative_decay(A) if kernels else None
-    y_diag = ssd_intra(x, A, acum, B, C, replay) if kernels else None
+    y_diag = ssd_intra(x, A, acum, B, C) if kernels else None
     if fused:
-        y, final_state = ssd_inter(x, A, acum, B, C, y_diag, chunk_owner, replay)
-        if edges:  # the slot keeps the whole output, and the recompute launches nothing for it
-            output = scan_out(y.reshape(batch, -1, heads, head_dim), residual, hidden_states, D, replay)
-            y = output.view_as(x)
+        y, final_state = ssd_inter(x, A, acum, B, C, y_diag, chunk_owner)
+        if edges:
+            output = scan_out(y.reshape(batch, -1, heads, head_dim), residual, hidden_states, D)
         else:
             output = y.reshape(batch, -1, heads, head_dim) + residual
-        if slot is not None and replay is None:
-            slot["y"] = y
         return (output[:, :length] if pad_size > 0 else output), final_state
     A = A.permute(0, 3, 1, 2)
     A_cumsum = torch.cumsum(A, dim=-1)
@@ -322,7 +296,6 @@ def _patch_mamba_mixer() -> None:
         original_init(self, config, *args, **kwargs)
         # Upstream clamps at ``time_step_min``; both engines apply (0, inf) whether a release declares it or not.
         self.time_step_limit = tuple(config.time_step_limit)
-        self.mamba_layers = config.layers_block_type.count(LINEAR_ATTENTION_LAYER_TYPE)
 
     @functools.wraps(original_forward)
     def forward(self, *args, **kwargs):
@@ -331,12 +304,7 @@ def _patch_mamba_mixer() -> None:
                 f"Nemotron-H's Mamba mixer reads conv1d.weight directly, so the {type(self.conv1d).__name__} on it "
                 f"would be bypassed. Leave conv1d out of lora_target_modules; in_proj and out_proj take adapters."
             )
-        # A mixer built before the patch holds no count and replays nothing.
-        token = _mamba_layers.set(getattr(self, "mamba_layers", 0))
-        try:
-            return original_forward(self, *args, **kwargs)
-        finally:
-            _mamba_layers.reset(token)
+        return original_forward(self, *args, **kwargs)
 
     mixer_cls.__init__ = __init__
     patch_layer_forward(mixer_cls, forward)

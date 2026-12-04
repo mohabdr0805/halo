@@ -95,13 +95,6 @@ def test_an_outer_checkpoint_skips_nothing(skips):
     assert not skips
 
 
-def test_a_mixer_counts_the_towers_mamba_layers():
-    """The replay's share of the device is over all of them."""
-    expected = NemotronHConfig(**TINY_NEMOTRON_H_CONFIG).layers_block_type.count("linear_attention")
-    assert expected == TINY_NEMOTRON_H_CONFIG["layers_block_type"].count("mamba") > 0
-    assert _block("mamba", torch.float32).mixer.mamba_layers == expected
-
-
 def test_a_short_row_runs_whole(skips, monkeypatch):
     monkeypatch.setattr(unread_projection, "MIN_TOKENS", 2 * TOKENS + 1)
     _grads("mamba", torch.float32, scoped=True)

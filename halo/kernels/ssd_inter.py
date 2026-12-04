@@ -212,7 +212,7 @@ def _state_bwd_db(
 
 class _SSDInter(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, x, a, acum, B, C, y_diag, owner, replay):
+    def forward(ctx, x, a, acum, B, C, y_diag, owner):
         batch, chunks, length, heads, head_dim = x.shape
         groups, state = B.shape[3:]
         pn = head_dim * state
@@ -228,13 +228,11 @@ class _SSDInter(torch.autograd.Function):
             s, acum, owner if owned else s, hin, chunks, L=length, H=heads, PN=pn, BLK=_BLK, OWNED=owned
         )
         del s
-        y = replay
-        if y is None:
-            y = torch.empty_like(x)
-            out = dims | {"BL": _OUT_BL}
-            _out_fwd[(batch * chunks, heads, length // _OUT_BL)](
-                C, acum, hin, y_diag, y, chunks, **out, num_warps=_OUT_WARPS, num_stages=_OUT_STAGES
-            )
+        y = torch.empty_like(x)
+        out = dims | {"BL": _OUT_BL}
+        _out_fwd[(batch * chunks, heads, length // _OUT_BL)](
+            C, acum, hin, y_diag, y, chunks, **out, num_warps=_OUT_WARPS, num_stages=_OUT_STAGES
+        )
         ctx.save_for_backward(x, acum, B, C, hin, owner)
         final = hin[:, -1].clone()
         ctx.mark_non_differentiable(final)
@@ -278,7 +276,7 @@ class _SSDInter(torch.autograd.Function):
         # passing's. So d/da[k] = sum_{l >= k} r[l] + sum_{l < k} w[l] + the passing's: the two sums of w that the
         # suffix form subtracts cancel, so the prefix is shifted, never taken as cumsum(w) - w.
         da = dacum.flip(2).cumsum(2).flip(2) + F.pad(w.cumsum(2)[:, :, :-1], (0, 0, 1, 0))
-        return dx, da + dlast.sum(-1)[:, :, None], None, dB, dC, dy, None, None
+        return dx, da + dlast.sum(-1)[:, :, None], None, dB, dC, dy, None
 
 
 def ssd_inter(
@@ -289,7 +287,6 @@ def ssd_inter(
     C: torch.Tensor,
     y_diag: torch.Tensor,
     chunk_owner: torch.Tensor | None = None,
-    replay: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """``x [b, c, l, h, p]`` (dt applied), ``a [b, c, l, h]`` (A * dt), its ``cumulative_decay``, ``B`` and
     ``C [b, c, l, g, n]``, fp32, from a zero state: the inter-chunk output of upstream's chunk scan, added to the
@@ -298,6 +295,5 @@ def ssd_inter(
     ``S[c] = sum_l exp(A_cum[c, -1] - A_cum[c, l]) x[c, l]^T B[c, l]``, the state entering each chunk
     ``H[c + 1] = exp(A_cum[c, -1]) H[c] + S[c]``, and its read-out ``y[c, l] = exp(A_cum[c, l]) C[c, l] H[c]^T``.
     Upstream joins the chunks with a ``[chunks, chunks]`` decay product per head, quadratic in the chunks, and its
-    einsums copy their permuted operands. With ``replay``, the output from a checkpoint's first pass, the read-out does
-    not run again: it returns that output, and the states its backward needs are rebuilt."""
-    return _SSDInter.apply(x, a, acum, B, C, y_diag, chunk_owner, replay)
+    einsums copy their permuted operands."""
+    return _SSDInter.apply(x, a, acum, B, C, y_diag, chunk_owner)

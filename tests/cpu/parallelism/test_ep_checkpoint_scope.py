@@ -42,15 +42,6 @@ def test_recompute_signal_is_independent_of_grad_mode():
         assert scope.is_recompute
 
 
-def test_a_scope_is_spent_past_its_recompute():
-    scope = RecomputeScope()
-    seen = []
-    for _ in range(3):
-        with scope:
-            seen.append(scope.is_spent)
-    assert seen == [False, False, True]
-
-
 def test_named_slots_are_independent():
     owner, scope = _Owner(), RecomputeScope()
     with scope:

@@ -3,11 +3,9 @@
 here: the load's warm-up leaves no kernel to compile, documents equal themselves alone, each GC mode equals no GC, the
 grouped body and the gated norm kernel equal upstream's, and the recompute stays under its per-token memory bar."""
 
-import contextlib
 import functools
 import statistics
 import time
-from collections.abc import Iterator
 
 import torch
 import torch.nn.functional as F
@@ -426,95 +424,19 @@ def test_every_gc_mode_equals_no_gc(
         assert fro_rel_err(grads[name], plain) <= _GC_GRAD_REL, name
 
 
-@contextlib.contextmanager
-def _seen_replays(share: float) -> Iterator[list[bool]]:
-    """Whether each scan replayed its output, with the replay allowed ``share`` of the device."""
-    replays, stock, stock_share = [], nemotron_h.ssd_inter, nemotron_h._REPLAY_SHARE
-
-    def ssd_inter(*args):
-        replays.append(args[-1] is not None)
-        return stock(*args)
-
-    nemotron_h.ssd_inter, nemotron_h._REPLAY_SHARE = ssd_inter, share
-    try:
-        yield replays
-    finally:
-        nemotron_h.ssd_inter, nemotron_h._REPLAY_SHARE = stock, stock_share
-
-
-def test_the_replay_keeps_to_its_bounds(device: torch.device) -> None:
-    """A row below ``MIN_TOKENS``, and a tower whose scan outputs pass their share of the device, replay nothing."""
-    block = _block(device)
-    for tokens, share, expected in ((2048, 1.0, False), (_ROW_TOKENS, 0.0, False), (_ROW_TOKENS, 1.0, True)):
-        with _seen_replays(share) as replays:
-            _loss_and_grads(block, _hidden(tokens, device).requires_grad_(True), True)
-        assert replays == [False, expected], (tokens, share, replays)
-    total = torch.cuda.get_device_properties(device).total_memory
-    release, layers = NEMOTRON_H_RELEASE_TEXT_CONFIG, block.mixer.mamba_layers
-    assert layers == release["layers_block_type"].count("mamba"), layers
-    kept = layers * _ROW_TOKENS * release["mamba_num_heads"] * release["mamba_head_dim"] * 4
-    for share, expected in ((1.01 * kept / total, True), (0.99 * kept / total, False)):
-        with _seen_replays(share) as replays:
-            _loss_and_grads(block, _hidden(_ROW_TOKENS, device).requires_grad_(True), True)
-        assert replays == [False, expected], (share, replays)
-
-
-def test_the_replayed_recompute_changes_no_gradient(device: torch.device, lengths: tuple[int, ...] | None) -> None:
-    """Under a scope the recompute replays the scan's output and skips ``out_proj``'s value, and every gradient is the
-    whole recompute's bit for bit, the conv's aside, as its kernel does not repeat its own."""
+def test_the_scoped_recompute_changes_no_gradient(device: torch.device, lengths: tuple[int, ...] | None) -> None:
+    """Under a scope the recompute skips ``out_proj``'s value, and every gradient is the whole recompute's bit for bit,
+    the conv's aside, as its kernel does not repeat its own."""
     block = _block(device)
     tokens = _ROW_TOKENS if lengths is None else sum(lengths)
     hidden = _hidden(tokens, device).requires_grad_(True)
     kwargs = {} if lengths is None else {"seq_idx": _seq_idx(lengths, device)}
-    with _seen_replays(1.0) as replays:
-        loss, grads = _loss_and_grads(block, hidden, True, **kwargs)
-        assert replays == [False, True], replays
-        hidden_grad, hidden.grad = hidden.grad, None
-        whole_loss, whole_grads = _loss_and_grads(block, hidden, True, scoped=False, **kwargs)
-        assert replays == [False, True, False, False], replays
+    loss, grads = _loss_and_grads(block, hidden, True, **kwargs)
+    hidden_grad, hidden.grad = hidden.grad, None
+    whole_loss, whole_grads = _loss_and_grads(block, hidden, True, scoped=False, **kwargs)
     assert torch.equal(loss, whole_loss) and torch.equal(hidden_grad, hidden.grad)
     moved = [name for name, grad in grads.items() if not torch.equal(grad, whole_grads[name])]
     assert set(moved) <= {"mixer.conv1d.weight", "mixer.conv1d.bias"}, moved
-
-
-def test_a_second_backward_runs_the_scan_whole(device: torch.device) -> None:
-    """``retain_graph`` reruns a recompute whose slots the first dropped, and gives the gradient of the first."""
-    block = _checkpointed(_block(device), True)
-    hidden = _hidden(_ROW_TOKENS, device).requires_grad_(True)
-    with _seen_replays(1.0) as replays:
-        loss = block(hidden).float().pow(2).mean()
-        loss.backward(retain_graph=True)
-        first = hidden.grad.clone()
-        hidden.grad = None
-        loss.backward()
-    assert replays == [False, True, False], replays
-    assert fro_rel_err(hidden.grad, first) <= _GC_GRAD_REL
-
-
-def test_a_scan_with_a_final_state_keeps_the_slots_in_order(device: torch.device) -> None:
-    """Such a scan runs the kernels in the first pass and the eager passing in the recompute. The scan after it still
-    finds its own output, and the pair gives the gradient of a recompute that replays nothing."""
-    inputs, arguments = _scan_inputs(_block(device), 1, _ROW_TOKENS, device)
-    inputs = {key: value.detach() for key, value in inputs.items()}
-    values = {key: value for key, value in inputs.items() if key != "hidden_states"}
-
-    def pair(x: torch.Tensor) -> torch.Tensor:
-        token = nemotron_h._mamba_layers.set(1)  # The mixer's, in the thread each pass runs on.
-        try:
-            nemotron_h._document_chunk_scan(x, **values, **arguments | {"return_final_states": True})
-            return torch.tanh(nemotron_h._document_chunk_scan(-0.5 * x, **values, **arguments))
-        finally:
-            nemotron_h._mamba_layers.reset(token)
-
-    run = functools.partial(checkpoint, use_reentrant=True)
-    gradients = []
-    for checkpoint_func in (run, scoped_checkpoint_func(run)):
-        x = inputs["hidden_states"].clone().requires_grad_(True)
-        with _seen_replays(1.0) as replays:
-            checkpoint_func(pair, x).sum().backward()
-        gradients.append(x.grad)
-    assert replays.count(True) == 1, replays
-    assert fro_rel_err(gradients[1], gradients[0]) <= _FP32_SCAN
 
 
 def test_the_recompute_stays_under_its_bar(device: torch.device, tokens: int) -> None:
@@ -604,24 +526,9 @@ def run(ctx):
     for name, lengths in (("whole_row", None), *_DOCUMENTS.items()):
         record_check(
             checks,
-            f"the_replayed_recompute_changes_no_gradient[{name}]",
-            functools.partial(test_the_replayed_recompute_changes_no_gradient, device, lengths),
+            f"the_scoped_recompute_changes_no_gradient[{name}]",
+            functools.partial(test_the_scoped_recompute_changes_no_gradient, device, lengths),
         )
-    record_check(
-        checks,
-        "a_second_backward_runs_the_scan_whole",
-        functools.partial(test_a_second_backward_runs_the_scan_whole, device),
-    )
-    record_check(
-        checks,
-        "a_scan_with_a_final_state_keeps_the_slots_in_order",
-        functools.partial(test_a_scan_with_a_final_state_keeps_the_slots_in_order, device),
-    )
-    record_check(
-        checks,
-        "the_replay_keeps_to_its_bounds",
-        functools.partial(test_the_replay_keeps_to_its_bounds, device),
-    )
     for tokens in (_ROW_TOKENS, _LONG_ROW_TOKENS):
         record_check(
             checks,

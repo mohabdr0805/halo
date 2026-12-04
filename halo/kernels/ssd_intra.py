@@ -124,18 +124,15 @@ def _launch(kernel, grid_mid: int, *tensors, x, acum, G, hpg):
 
 class _SSDIntra(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, x, a, acum, G, replay: torch.Tensor | None) -> torch.Tensor:
+    def forward(ctx, x: torch.Tensor, a: torch.Tensor, acum: torch.Tensor, G: torch.Tensor) -> torch.Tensor:
         batch, chunks, length, heads, head_dim = x.shape
         groups = G.shape[2]
         hpg = heads // groups
         if length % _BL or heads % groups or hpg & (hpg - 1) or G.shape != (batch, chunks, groups, length, length):
             raise ValueError(f"x {tuple(x.shape)} a {tuple(a.shape)} G {tuple(G.shape)}")
         x, G = x.contiguous(), G.contiguous()
-        if replay is None:
-            y = torch.empty_like(x)
-            _launch(_fwd_kernel, heads, x, acum, G, y, x=x, acum=acum, G=G, hpg=hpg)
-        else:  # the whole output is known, so no one reads this part of it
-            y = replay.view_as(x)
+        y = torch.empty_like(x)
+        _launch(_fwd_kernel, heads, x, acum, G, y, x=x, acum=acum, G=G, hpg=hpg)
         ctx.save_for_backward(x, acum, G)
         return y
 
@@ -154,7 +151,7 @@ class _SSDIntra(torch.autograd.Function):
             x.stride(1), x.stride(2), x.stride(3), acum.stride(1), acum.stride(2), G.stride(1), G.stride(2),
             L=length, P=x.shape[-1], BL=_BL, HPG=hpg, PREC=_PREC, num_warps=_DGDA_WARPS, num_stages=_DGDA_STAGES,
         )  # fmt: skip
-        return dx, part.sum(1).view(acum.shape), None, dG, None
+        return dx, part.sum(1).view(acum.shape), None, dG
 
 
 def cumulative_decay(a: torch.Tensor) -> torch.Tensor:
@@ -163,19 +160,11 @@ def cumulative_decay(a: torch.Tensor) -> torch.Tensor:
     return torch.cumsum(a.detach().double(), dim=2)
 
 
-def ssd_intra(
-    x: torch.Tensor,
-    a: torch.Tensor,
-    acum: torch.Tensor,
-    B: torch.Tensor,
-    C: torch.Tensor,
-    replay: torch.Tensor | None = None,
-) -> torch.Tensor:
+def ssd_intra(x: torch.Tensor, a: torch.Tensor, acum: torch.Tensor, B: torch.Tensor, C: torch.Tensor) -> torch.Tensor:
     """``x [b, c, l, h, p]`` (dt applied), ``a [b, c, l, h]`` (A * dt), its :func:`cumulative_decay`, ``B`` and
     ``C [b, c, l, g, n]``, fp32: the intra-chunk output ``[b, c, l, h, p]`` of upstream's
     ``einsum(C B^T * exp(segment_sum(A)), x)``. ``G`` stays a cuBLAS product, so its gradient reaches ``B`` and ``C``
     through autograd. The cumulative decay is in fp64, so a segment ``A_cum[l] - A_cum[s]`` is exact to fp32 however
-    long the prefix. With ``replay``, the scan's output from a checkpoint's first pass, only the gradients are left to
-    compute and the value returned is not the intra-chunk output."""
+    long the prefix."""
     G = torch.matmul(C.permute(0, 1, 3, 2, 4), B.permute(0, 1, 3, 4, 2))  # [b, c, g, l, s]
-    return _SSDIntra.apply(x, a, acum, G, replay)
+    return _SSDIntra.apply(x, a, acum, G)

@@ -29,7 +29,7 @@ nemotron_h.apply_nemotron_h_patches()
 KERNEL_FITS, EDGES_FIT = nemotron_h._intra_kernel_fits, nemotron_h._edge_kernels_fit
 KERNEL_NORM = NemotronHRMSNormGated.forward
 MIN_TOKENS = unread_projection.MIN_TOKENS
-STEPS = ("einsum scan", "+ scan kernels", "+ gated norm", "+ unread projection", "+ scan replay", "+ scan ends")
+STEPS = ("einsum scan", "+ scan kernels", "+ gated norm", "+ unread projection", "+ scan ends")
 
 
 def apply(step: int) -> None:
@@ -37,8 +37,7 @@ def apply(step: int) -> None:
     nemotron_h._intra_kernel_fits = KERNEL_FITS if step >= 1 else lambda *_: False
     NemotronHRMSNormGated.forward = KERNEL_NORM if step >= 2 else inspect.unwrap(KERNEL_NORM)
     unread_projection.MIN_TOKENS = MIN_TOKENS if step >= 3 else NEVER
-    nemotron_h.MIN_TOKENS = MIN_TOKENS if step >= 4 else NEVER
-    nemotron_h._edge_kernels_fit = EDGES_FIT if step >= 5 else lambda *_: False
+    nemotron_h._edge_kernels_fit = EDGES_FIT if step >= 4 else lambda *_: False
 
 
 def timed(run, warm: int = 6, passes: int = 15) -> float:

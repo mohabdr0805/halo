@@ -103,9 +103,7 @@ class _ScanIn(torch.autograd.Function):
 
 class _ScanOut(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, y, residual, hidden, D, replay):
-        if replay is not None:  # the output of a checkpoint's first pass
-            return replay.view_as(y)
+    def forward(ctx, y, residual, hidden, D):
         batch, length, heads, head_dim = y.shape
         flat, y = _rows(hidden), y.contiguous()
         out = torch.empty_like(y)
@@ -117,7 +115,7 @@ class _ScanOut(torch.autograd.Function):
     @staticmethod
     @once_differentiable
     def backward(ctx, grad):
-        return grad, grad, None, None, None
+        return grad, grad, None, None
 
 
 def scan_in(hidden: torch.Tensor, dt: torch.Tensor, D: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
@@ -127,9 +125,6 @@ def scan_in(hidden: torch.Tensor, dt: torch.Tensor, D: torch.Tensor) -> tuple[to
     return _ScanIn.apply(hidden, dt, D)
 
 
-def scan_out(
-    y: torch.Tensor, residual: torch.Tensor, hidden: torch.Tensor, D: torch.Tensor, replay: torch.Tensor | None = None
-) -> torch.Tensor:
-    """``y [b, t, h, p]`` fp32 plus the ``residual`` of :func:`scan_in` over the same ``hidden`` and ``D``. With
-    ``replay``, this output from a checkpoint's first pass, nothing runs and ``y``'s value is not read."""
-    return _ScanOut.apply(y, residual, hidden.detach(), D.detach(), replay)
+def scan_out(y: torch.Tensor, residual: torch.Tensor, hidden: torch.Tensor, D: torch.Tensor) -> torch.Tensor:
+    """``y [b, t, h, p]`` fp32 plus the ``residual`` of :func:`scan_in` over the same ``hidden`` and ``D``."""
+    return _ScanOut.apply(y, residual, hidden.detach(), D.detach())
