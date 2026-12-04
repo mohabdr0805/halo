@@ -3,6 +3,7 @@
 here: the load's warm-up leaves no kernel to compile, documents equal themselves alone, each GC mode equals no GC, the
 grouped body and the gated norm kernel equal upstream's, and the recompute stays under its per-token memory bar."""
 
+import copy
 import functools
 import statistics
 import time
@@ -359,7 +360,8 @@ def test_the_final_state_keeps_its_gradient(device: torch.device, stock_scan) ->
 
 def test_the_gated_norm_kernel_equals_upstreams(device: torch.device) -> None:
     """The scan's fp32 output, a bf16 gate and weight; output and every gradient against upstream's, and without
-    autocast the same output stored in the gate's dtype. The block's graph holds the kernel's backward."""
+    autocast the same output stored in the gate's dtype by a mixer's own norm, in upstream's by any other. The block's
+    graph holds the kernel's backward."""
     block = _block(device)
     norm = block.mixer.norm
     tokens, width = _ROW_TOKENS, norm.weight.numel()
@@ -386,6 +388,9 @@ def test_the_gated_norm_kernel_equals_upstreams(device: torch.device) -> None:
     moved = int((stored != cast).sum())
     log(f"  bf16 output: {moved} of {cast.numel()} values off the cast one")
     assert stored.dtype == torch.bfloat16 and moved <= _BF16_TIES * cast.numel()
+    loose = copy.deepcopy(norm)  # a norm no mixer casts after: upstream's dtype
+    del loose.output_cast_by_mixer
+    assert loose(hidden, gate).dtype == type(norm).forward.__wrapped__(loose, hidden, gate).dtype == torch.float32
     leaves = (hidden, gate, norm.weight)
     pair = [torch.autograd.grad(output, leaves, grad.bfloat16()) for output in (stored, cast)]
     assert all(fro_rel_err(*values) <= bound for *values, bound in zip(*pair, bounds, strict=True))

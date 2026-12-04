@@ -1,0 +1,10 @@
+# Two H200 (Modal), one container, 2026-12-04, medians of 15 passes, 3 rounds (min to max of the rounds).
+  1024 stock                       5.86 ms (5.66 to 7.78)
+  1024 + relu2 kernel              5.72 ms (5.72 to 7.02)
+  1024 + unread expert output      5.62 ms (5.54 to 6.04)
+  8192 stock                      15.85 ms (15.83 to 15.93)
+  8192 + relu2 kernel             14.37 ms (14.16 to 14.42)
+  8192 + unread expert output     13.54 ms (13.52 to 13.58)
+ 49152 stock                      79.73 ms (79.60 to 79.74)
+ 49152 + relu2 kernel             72.80 ms (72.21 to 73.26)
+ 49152 + unread expert output     68.22 ms (67.87 to 68.54)

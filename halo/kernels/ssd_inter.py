@@ -210,6 +210,12 @@ def _state_bwd_db(
     tl.store(db_ptr + ((bc * L + rl[:, None]) * G + g) * N + rn[None, :], db)
 
 
+def _dims(x: torch.Tensor, B: torch.Tensor) -> dict:
+    *_, length, heads, head_dim = x.shape
+    groups, state = B.shape[3:]
+    return {"L": length, "H": heads, "G": groups, "P": head_dim, "N": state, "BL": _BL, "PREC": _PREC}
+
+
 class _SSDInter(torch.autograd.Function):
     @staticmethod
     def forward(ctx, x, a, acum, B, C, y_diag, owner):
@@ -219,7 +225,7 @@ class _SSDInter(torch.autograd.Function):
         if length % _OUT_BL or state % _OUT_BL or heads % groups or pn % _BLK or (owner is not None and batch != 1):
             raise ValueError(f"x {tuple(x.shape)} a {tuple(a.shape)} B {tuple(B.shape)}")
         x, B, C, y_diag = x.contiguous(), B.contiguous(), C.contiguous(), y_diag.contiguous()
-        dims = {"L": length, "H": heads, "G": groups, "P": head_dim, "N": state, "BL": _BL, "PREC": _PREC}
+        dims = _dims(x, B)
         s = torch.empty(batch, chunks, heads, head_dim, state, device=x.device, dtype=torch.float32)
         _state_fwd[(batch * chunks, heads)](x, acum, B, s, **dims, num_warps=_WARPS, num_stages=_STAGES)
         hin = torch.empty(batch, chunks + 1, heads, head_dim, state, device=x.device, dtype=torch.float32)
@@ -245,7 +251,7 @@ class _SSDInter(torch.autograd.Function):
         batch, chunks, length, heads, head_dim = x.shape
         groups, state = B.shape[3:]
         pn = head_dim * state
-        dims = {"L": length, "H": heads, "G": groups, "P": head_dim, "N": state, "BL": _BL, "PREC": _PREC}
+        dims = _dims(x, B)
         dy = dy.contiguous()
         f32 = {"device": x.device, "dtype": torch.float32}
         dh = torch.empty(batch, chunks, heads, head_dim, state, **f32)

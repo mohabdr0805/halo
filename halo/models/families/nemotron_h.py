@@ -296,6 +296,8 @@ def _patch_mamba_mixer() -> None:
         original_init(self, config, *args, **kwargs)
         # Upstream clamps at ``time_step_min``; both engines apply (0, inf) whether a release declares it or not.
         self.time_step_limit = tuple(config.time_step_limit)
+        # The mixer casts its norm's output to its own dtype right after, so that norm may store it there.
+        self.norm.output_cast_by_mixer = True
 
     @functools.wraps(original_forward)
     def forward(self, *args, **kwargs):
@@ -327,9 +329,11 @@ def _patch_gated_norm() -> None:
             or gate.shape != hidden_states.shape
         ):
             return original_forward(self, hidden_states, gate)
-        # Without autocast the gate is in the mixer's input dtype, which the mixer casts this output to right after: from
-        # an fp32 scan output the kernel stores it there, the one rounding that cast makes.
-        stored = hidden_states.dtype == torch.float32 and gate.dtype in kernel_dtypes
+        # A mixer's own norm, without autocast: the gate is in the mixer's input dtype, which the mixer casts this output
+        # to right after, so from an fp32 scan output the kernel stores it there, the one rounding that cast makes. Any
+        # other caller gets upstream's dtype.
+        owned = getattr(self, "output_cast_by_mixer", False)
+        stored = owned and hidden_states.dtype == torch.float32 and gate.dtype in kernel_dtypes
         out_dtype = gate.dtype if stored and not torch.is_autocast_enabled("cuda") else None
         weight, eps = self.weight, self.variance_epsilon
         return gated_group_rms_norm(hidden_states, gate, weight, self.group_size, eps, out_dtype)
