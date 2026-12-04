@@ -4,7 +4,8 @@ gradient.
 
 ``--expert-tp-size 2`` also splits each expert FFN two ways. ``--no-latent`` runs Nemotron-H's experts on the hidden state,
 as its Lightning release does. ``--empty-rank`` lifts the bias of EP rank 0's experts so every pick lands there and rank
-1's experts receive no token. A ``PINNED_ROUTING_FAMILIES`` member runs its stock model on the EP model's top-k picks,
+1's experts receive no token. ``--checkpointed`` recomputes Nemotron-H's EP blocks, where no last expert projection runs.
+A ``PINNED_ROUTING_FAMILIES`` member runs its stock model on the EP model's top-k picks,
 which must be the stock router's own up to bf16 near-ties.
 """
 
@@ -23,6 +24,7 @@ from halo.distributed.expert_parallel.moe_layer.layer import named_ep_layers
 from halo.distributed.expert_parallel.parallelize import apply_ep_layers, ep_claimed_blocks
 from halo.distributed.parallelism_config import ParallelismConfig
 from halo.model_loading.model_preparation import apply_family_patches
+from halo.models.gradient_checkpointing import enable_scoped_gradient_checkpointing
 from halo.models.moe.balancing import resolve_balancing_mode
 from halo.models.moe.expert_layout import SEPARATE_GLU_PROJECTIONS
 from tests.common.distributed import world_max, world_min, world_spread
@@ -296,6 +298,20 @@ def _count_received_tokens(layers) -> list[int]:
     return received
 
 
+def _count_unread_outputs(layers) -> list[bool]:
+    """Whether each grouped expert compute, one entry per call, skips its last projection."""
+    unread = []
+    for layer in layers:
+        is_unread = layer._expert_output_is_unread
+
+        def recording(is_unread=is_unread):
+            unread.append(is_unread())
+            return unread[-1]
+
+        layer._expert_output_is_unread = recording
+    return unread
+
+
 def run_family(ctx, family: str, cos_min: float, expert_tp_size: int = 1, *, overrides: dict | None = None) -> dict:
     """COLLECTIVE. ``cos_min`` floors every gradient's direction."""
     pc = ParallelismConfig(ep_size=ctx.world_size // expert_tp_size, expert_tp_size=expert_tp_size)
@@ -316,6 +332,9 @@ def run_family(ctx, family: str, cos_min: float, expert_tp_size: int = 1, *, ove
     layers = [layer for _, layer in named_ep_layers(model)]
     pinned_routing = family in PINNED_ROUTING_FAMILIES
     received = _count_received_tokens(layers) if ARGS.empty_rank else None
+    unread = _count_unread_outputs(layers) if ARGS.checkpointed else None
+    if ARGS.checkpointed:
+        enable_scoped_gradient_checkpointing(model, gradient_checkpointing_kwargs={"use_reentrant": True})
 
     def train_step(module) -> float:
         module.train()
@@ -360,6 +379,8 @@ def run_family(ctx, family: str, cos_min: float, expert_tp_size: int = 1, *, ove
         most_elsewhere = world_max(0 if on_rank0 else max(received), ctx.device)
         checks["rank0_received_tokens_in_every_layer"] = fewest_on_rank0 > 0 and len(received) == len(layers)
         checks["other_ranks_received_none"] = most_elsewhere == 0
+    if unread is not None:
+        checks["only_the_recompute_skips_the_last_projection"] = unread == [False] * len(layers) + [True] * len(layers)
     ep_cls = ep_layer_class_by_model_type()[family]
     checks |= _compare_blocks(model, reference, ep_cls, pc.ep_size, metrics, cos_min=cos_min)
     if family in FAMILY_CHECKS:
@@ -372,7 +393,10 @@ parser.add_argument("--family", choices=sorted(TINY_MOE_FAMILIES), required=True
 parser.add_argument("--expert-tp-size", type=int, choices=(1, 2), default=1)
 parser.add_argument("--no-latent", action="store_true", help=f"{NO_LATENT_FAMILY} with moe_latent_size unset")
 parser.add_argument("--empty-rank", action="store_true", help=f"{EMPTY_RANK_FAMILY} with every pick on EP rank 0")
+parser.add_argument("--checkpointed", action="store_true", help=f"{NO_LATENT_FAMILY} under reentrant checkpointing")
 ARGS = parser.parse_args()
+if ARGS.checkpointed and ARGS.family != NO_LATENT_FAMILY:
+    parser.error(f"--checkpointed takes --family {NO_LATENT_FAMILY}")
 if ARGS.no_latent and ARGS.family != NO_LATENT_FAMILY:
     parser.error(f"--no-latent takes --family {NO_LATENT_FAMILY}")
 if ARGS.empty_rank and (ARGS.family != EMPTY_RANK_FAMILY or ARGS.expert_tp_size != 1):

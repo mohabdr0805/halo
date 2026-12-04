@@ -16,8 +16,14 @@ from halo.kernels.grouped_mm import GROUPED_MM_SMALL_TILE_DIM
 from halo.kernels.lowp.deepgemm import warm_fp8_wgrad
 from halo.kernels.lowp.frozen_bank import FrozenExpertBank
 from halo.kernels.lowp.spec import LowpSpec
-from halo.kernels.moe_permute import MoEGatherPermute, MoEWeightedUnpermute, warm_permute_kernels
+from halo.kernels.moe_permute import (
+    MoEGatherPermute,
+    MoEUnreadExpertOutput,
+    MoEWeightedUnpermute,
+    warm_permute_kernels,
+)
 from halo.kernels.moe_route_sort import RECEIVE_COUNTS_DISAGREE, sort_routing_by_expert, warm_route_sort_kernels
+from halo.models.gradient_checkpointing import active_recompute_scope
 from halo.models.moe.expert_layout import ExpertLayoutKind
 from halo.runtime.ranks import is_global_main_process
 
@@ -48,6 +54,9 @@ class EPExpertComputeMixin:
     _expert_adapters_enabled: bool
     expert_lora_scaling: float
     expert_lora_dropout: nn.Module
+
+    # Whether the routed output is ``down_proj``'s product alone, with no bias or norm after it.
+    _DOWN_PROJ_IS_OUTPUT = False
 
     # Fused GLU-combine kernel, derived from the resolved activation by ``_resolve_activation``; None = eager.
     _fused_glu_mul: Callable[[torch.Tensor, torch.Tensor], torch.Tensor] | None = None
@@ -249,10 +258,26 @@ class EPExpertComputeMixin:
         )
 
         with torch.amp.autocast("cuda", dtype=output_dtype):
+            if self._expert_output_is_unread():
+                h = self._expert_hidden(sorted_tokens, lambda x, attr: self._expert_proj(x, attr, offs, output_dtype))
+                weights, bank = sorted_weights.to(output_dtype), self.down_proj.to(output_dtype)
+                return MoEUnreadExpertOutput.apply(h, bank, offs, weights, sorted_token_idx, tokens.shape[0])
             expert_out = self._grouped_expert_ffn(sorted_tokens, offs, sorted_expert_ids, output_dtype)
 
         return MoEWeightedUnpermute.apply(
             expert_out.to(output_dtype).contiguous(), sorted_weights.to(output_dtype), sorted_token_idx, inv_map
+        )
+
+    def _expert_output_is_unread(self) -> bool:
+        """In a reentrant recompute, whose combine replays the first pass's result over this one's operand."""
+        scope = active_recompute_scope()
+        return (
+            self._DOWN_PROJ_IS_OUTPUT
+            and self.ep_size > 1
+            and scope is not None
+            and scope.is_reentrant_recompute
+            and not (self._lowp is not None and self._lowp.enabled)
+            and not (self._expert_adapters_enabled and "down_proj" in self._expert_lora_attrs)
         )
 
     def _grouped_expert_ffn(
@@ -376,9 +401,12 @@ class EPExpertComputeMixin:
 
     def _glu_ffn(self, x: torch.Tensor, proj: Callable[[torch.Tensor, str], torch.Tensor]) -> torch.Tensor:
         """The GLU FFN through ``proj(x, weight_attr)`` on either stored layout, for the loop and grouped paths."""
+        return proj(self._expert_hidden(x, proj), "down_proj")
+
+    def _expert_hidden(self, x: torch.Tensor, proj: Callable[[torch.Tensor, str], torch.Tensor]) -> torch.Tensor:
         if self._stores_fused_glu:
-            return proj(self._glu_combine_packed(proj(x, "gate_up_proj")), "down_proj")
-        return proj(self._glu_combine(proj(x, "gate_proj"), proj(x, "up_proj")), "down_proj")
+            return self._glu_combine_packed(proj(x, "gate_up_proj"))
+        return self._glu_combine(proj(x, "gate_proj"), proj(x, "up_proj"))
 
     def _expert_proj_single(self, idx: int, x: torch.Tensor, weight_attr: str) -> torch.Tensor:
         out = self._expert_base_proj_single(idx, x, weight_attr)

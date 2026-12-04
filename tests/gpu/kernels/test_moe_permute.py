@@ -8,9 +8,16 @@ slots, token-less rows and empty dispatch.
 import torch
 
 from halo.kernels import moe_permute
-from halo.kernels.moe_permute import MoEWeightedUnpermute, build_inv_map, gather_reduce_rows
+from halo.kernels.grouped_mm import grouped_mm
+from halo.kernels.moe_permute import (
+    MoEUnreadExpertOutput,
+    MoEWeightedUnpermute,
+    build_inv_map,
+    gather_reduce_rows,
+)
 from tests.common.harness import gpu_test_main, record_check
 from tests.common.numerics import fro_rel_err, max_abs_rel_err
+from tests.common.rank_log import log
 
 DTYPE_TOLS = ((torch.float32, 1e-5), (torch.bfloat16, 2e-2))
 # A bf16 result accumulated in fp32 is the exact result rounded once; rounding a partial sum to bf16 lands 1.4x-1.7x
@@ -49,6 +56,40 @@ def test_weighted_unpermute_matches_index_add(dtype, tol, n_tokens, top_k, hidde
     weights = torch.rand(n_sorted, generator=generator, device="cuda", dtype=dtype).requires_grad_(True)
     grad = torch.randn(n_tokens, hidden, generator=generator, device="cuda", dtype=dtype)
     _check_against_index_add(expert_out, weights, token_idx, inv_map, n_tokens, grad, tol)
+
+
+def test_an_unread_expert_output_keeps_its_gradients():
+    """Without the projection's output, the gradients of its input and weight stay bit for bit, and that of the routing
+    weight, read off the projection's backward, is as far from fp64 as the one read off the bf16 output."""
+    generator = torch.Generator(device="cuda").manual_seed(0)
+    experts, per_expert, width, hidden, top_k = 4, 512, 1856, 2688, 6
+    n_sorted = experts * per_expert
+    n_tokens = n_sorted // top_k + 1
+    token_idx, inv_map = _routing(n_tokens, top_k, n_sorted, generator)
+    offs = torch.arange(1, experts + 1, device="cuda", dtype=torch.int32) * per_expert
+    draw = {"generator": generator, "device": "cuda", "dtype": torch.bfloat16}
+    h = torch.randn(n_sorted, width, **draw).relu().square()
+    bank = torch.randn(experts, width, hidden, **draw) / width**0.5
+    weights = torch.rand(n_sorted, **draw) * 0.5 + 0.01
+    grad = torch.randn(n_tokens, hidden, **draw) * 1e-3
+
+    def run(unread, dtype=torch.bfloat16):
+        leaves = [t.to(dtype, copy=True).requires_grad_(True) for t in (h, bank, weights)]
+        if unread:
+            out = MoEUnreadExpertOutput.apply(leaves[0], leaves[1], offs, leaves[2], token_idx, n_tokens)
+        elif dtype == torch.float64:
+            rows = torch.cat([x @ w for x, w in zip(leaves[0].chunk(experts), leaves[1], strict=True)])
+            out = rows.new_zeros(n_tokens, hidden).index_add(0, token_idx, rows * leaves[2].unsqueeze(-1))
+        else:
+            rows = grouped_mm(leaves[0], leaves[1], offs=offs)
+            out = MoEWeightedUnpermute.apply(rows, leaves[2], token_idx, inv_map)
+        return torch.autograd.grad(out, leaves, grad.to(dtype))
+
+    exact, read, unread = run(False, torch.float64), run(False), run(True)
+    assert torch.equal(unread[0], read[0]) and torch.equal(unread[1], read[1])
+    ours, reference = fro_rel_err(unread[2], exact[2]), fro_rel_err(read[2], exact[2])
+    log(f"routing weight gradient against fp64: {reference:.2e} read, {ours:.2e} unread")
+    assert ours < 2 * reference, (ours, reference)
 
 
 def test_weighted_unpermute_takes_strided_inputs():
@@ -181,6 +222,9 @@ def run(ctx) -> dict:
                 f"weighted_unpermute_matches_index_add[{dtype}-{n_tokens}x{top_k}x{hidden}]",
                 lambda: test_weighted_unpermute_matches_index_add(dtype, tol, n_tokens, top_k, hidden, fill),
             )
+    record_check(
+        checks, "an_unread_expert_output_keeps_its_gradients", test_an_unread_expert_output_keeps_its_gradients
+    )
     record_check(checks, "weighted_unpermute_takes_strided_inputs", test_weighted_unpermute_takes_strided_inputs)
     for dtype, _ in DTYPE_TOLS:
         record_check(

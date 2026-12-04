@@ -1087,6 +1087,10 @@ MANIFEST: dict[str, TestSpec] = {
             ),
             # No latent, the shape of Nemotron-H's Lightning release, on the wire and through the expert split.
             Row("--family nemotron_h --no-latent", markers=("gpu", "core", "2gpu", "ep", "moe", "nemotron")),
+            Row(
+                "--family nemotron_h --no-latent --checkpointed",
+                markers=("gpu", "core", "2gpu", "ep", "moe", "nemotron"),
+            ),
             # Every pick on rank 0's experts: rank 1 reduces Muse Spark's post-expert norm from an empty receive.
             Row("--family muse_spark --empty-rank", markers=("gpu", "core", "2gpu", "ep", "moe", "muse")),
             Row(

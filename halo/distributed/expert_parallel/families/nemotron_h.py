@@ -25,6 +25,8 @@ class EPNemotronHMoELayer(EPGroupLimitedMoELayerBase):
     # The router's module never runs here, and the modeling has no aux loss to lose: the bias is the one balancing.
     SEVERS_AUX_LOSS = True
 
+    _DOWN_PROJ_IS_OUTPUT = True
+
     @classmethod
     def _detect_hidden_dim(cls, router: nn.Module | None, experts: nn.Module) -> int:
         """The latent; the router's input width is the hidden state's, which never reaches the wire."""
@@ -52,8 +54,8 @@ class EPNemotronHMoELayer(EPGroupLimitedMoELayerBase):
         with torch.amp.autocast("cuda", enabled=False):
             return self.act_fn(tokens)
 
-    def _glu_ffn(self, x: torch.Tensor, proj: Callable[[torch.Tensor, str], torch.Tensor]) -> torch.Tensor:
-        return proj(self._expert_activation(proj(x, "up_proj")), "down_proj")
+    def _expert_hidden(self, x: torch.Tensor, proj: Callable[[torch.Tensor, str], torch.Tensor]) -> torch.Tensor:
+        return self._expert_activation(proj(x, "up_proj"))
 
     def _glu_combine_name(self) -> str:
         return "none (gateless)"
