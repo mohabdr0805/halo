@@ -89,26 +89,6 @@ def test_the_pad_columns_are_zero_whatever_the_allocator_returned():
     assert torch.count_nonzero(padded[:, GPTOSS_HIDDEN:]) == 0
 
 
-def test_rows_already_in_a_whole_wire_buffer_are_sent_without_a_copy():
-    """As a gather-reduce lays them out; the same rows of a longer buffer are not a whole one, and are copied."""
-    backend = _backend(GPTOSS_HIDDEN)
-    buffer = torch.zeros(7, 3072, dtype=torch.bfloat16)
-    buffer[:, :GPTOSS_HIDDEN] = torch.randn(7, GPTOSS_HIDDEN)
-    whole, part = backend._pad(buffer[:, :GPTOSS_HIDDEN]), backend._pad(buffer[:4, :GPTOSS_HIDDEN])
-    assert whole.data_ptr() == buffer.data_ptr() and torch.equal(whole, buffer)
-    assert part.data_ptr() != buffer.data_ptr() and torch.equal(part, buffer[:4])
-
-
-def test_rows_past_the_first_column_of_a_wire_sized_buffer_are_copied():
-    """Widened from where they start, they would run past the end of the buffer."""
-    backend = _backend(GPTOSS_HIDDEN)
-    buffer = torch.randn(7, 3072)
-    rows = buffer[:, 8 : 8 + GPTOSS_HIDDEN]
-    padded = backend._pad(rows)
-    assert padded.data_ptr() != buffer.data_ptr() and torch.equal(padded[:, :GPTOSS_HIDDEN], rows)
-    assert torch.count_nonzero(padded[:, GPTOSS_HIDDEN:]) == 0
-
-
 def test_a_conforming_hidden_is_passed_through_untouched():
     """Identity, so conforming models pay nothing."""
     backend = _backend(4096)

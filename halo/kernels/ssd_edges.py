@@ -80,8 +80,9 @@ class _ScanIn(torch.autograd.Function):
         )
         ctx.save_for_backward(flat, dt, D)
         ctx.shape = hidden.shape
-        # The residual D * hidden is never written: scan_out reads hidden itself, and hands its gradient back here.
-        return x, x.new_empty(1).expand(x.shape)
+        # The residual D * hidden is never computed, zeros stand in: scan_out reads hidden itself, and hands its gradient
+        # back here.
+        return x, x.new_zeros(1).expand(x.shape)
 
     @staticmethod
     @once_differentiable

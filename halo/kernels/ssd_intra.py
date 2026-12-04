@@ -164,7 +164,7 @@ def ssd_intra(x: torch.Tensor, a: torch.Tensor, acum: torch.Tensor, B: torch.Ten
     """``x [b, c, l, h, p]`` (dt applied), ``a [b, c, l, h]`` (A * dt), its :func:`cumulative_decay`, ``B`` and
     ``C [b, c, l, g, n]``, fp32: the intra-chunk output ``[b, c, l, h, p]`` of upstream's
     ``einsum(C B^T * exp(segment_sum(A)), x)``. ``G`` stays a cuBLAS product, so its gradient reaches ``B`` and ``C``
-    through autograd. The cumulative decay is in fp64, so a segment ``A_cum[l] - A_cum[s]`` is exact to fp32 however
-    long the prefix."""
+    through autograd. The cumulative decay is in fp64, so a segment ``A_cum[l] - A_cum[s]`` keeps the digits an fp32
+    prefix loses as it grows."""
     G = torch.matmul(C.permute(0, 1, 3, 2, 4), B.permute(0, 1, 3, 4, 2))  # [b, c, g, l, s]
     return _SSDIntra.apply(x, a, acum, G)
