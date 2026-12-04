@@ -255,8 +255,9 @@ def _scan_inputs(block, batch: int, tokens: int, device: torch.device) -> tuple[
     return {key: value.requires_grad_(True) for key, value in inputs.items()}, arguments
 
 
-def _leaves(inputs: dict, dtype: torch.dtype = torch.float32, rows=slice(None)) -> dict:
+def _leaves(inputs: dict, dtype: torch.dtype = torch.float32, rows: slice | None = None) -> dict:
     """Fresh leaves of the same values; a tensor of tokens keeps ``rows`` of them."""
+    rows = slice(None) if rows is None else rows
     return {
         key: (value if value.dim() < 2 else value[:, rows]).detach().to(dtype, copy=True).requires_grad_(True)
         for key, value in inputs.items()
