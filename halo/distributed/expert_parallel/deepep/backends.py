@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import itertools
 import logging
+import math
 import os
 from abc import ABC, abstractmethod
 from functools import lru_cache
@@ -393,10 +394,14 @@ class _ElasticBackend(DeepEPBackend):
         return self._slice(grad_x)
 
     def _pad(self, t: torch.Tensor) -> torch.Tensor:
-        """Zero-pad the feature dim to the wire width in one pass (``F.pad`` makes two)."""
+        """Zero-pad the feature dim to the wire width in one pass (``F.pad`` makes two); rows a gather-reduce already
+        laid out in a whole buffer of that width (``moe_permute.wire_row_pad``) are sent as they are."""
         if not self._needs_pad:
-            return t
-        hidden = self._d.hidden_dim
+            return t.contiguous()
+        hidden, rows = self._d.hidden_dim, (t.shape[0], self._padded_hidden)
+        whole = t.untyped_storage().nbytes() == math.prod(rows) * t.element_size()
+        if whole and t.stride() == (self._padded_hidden, 1):
+            return t.as_strided(rows, t.stride())
         out = t.new_empty((*t.shape[:-1], self._padded_hidden))
         out[..., :hidden].copy_(t)
         out[..., hidden:].zero_()
@@ -485,11 +490,13 @@ class _LegacyBackend(DeepEPBackend):
         return recv_x, recv_topk_idx, recv_topk_weights, handle, tuple(recv_counts)
 
     def dispatch_backward(self, grad_recv_x, grad_recv_topk_weights, handle):
-        grad_x, grad_w, _ = self.buffer.combine(grad_recv_x, handle=handle, topk_weights=grad_recv_topk_weights)
+        grad_x, grad_w, _ = self.buffer.combine(
+            grad_recv_x.contiguous(), handle=handle, topk_weights=grad_recv_topk_weights
+        )
         return grad_x, grad_w
 
     def combine_forward(self, x, topk_weights, handle):
-        combined_x, _, _ = self.buffer.combine(x, handle=handle, topk_weights=topk_weights)
+        combined_x, _, _ = self.buffer.combine(x.contiguous(), handle=handle, topk_weights=topk_weights)
         return combined_x
 
     def combine_backward(self, grad_combined_x, handle):

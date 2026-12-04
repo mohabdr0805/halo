@@ -16,7 +16,7 @@ _SMALL_INDEX_ROWS = 16
 
 
 # ``n_src`` (the dispatch's sorted-row count) changes every step; see ``fused_glu._glu_fwd_kernel``.
-@triton.jit(do_not_specialize=["n_src"])
+@triton.jit(do_not_specialize=["n_src", "out_stride"])
 def _gather_reduce_kernel(
     src_ptr,
     weight_ptr,
@@ -24,6 +24,7 @@ def _gather_reduce_kernel(
     out_ptr,
     n_src,
     hidden,
+    out_stride,
     TOP_K: tl.constexpr,
     HAS_WEIGHT: tl.constexpr,
     BLOCK_H: tl.constexpr,
@@ -39,7 +40,7 @@ def _gather_reduce_kernel(
         if HAS_WEIGHT:
             vals = vals * tl.load(weight_ptr + src_row, mask=valid, other=0.0).to(tl.float32)
         acc += vals
-    tl.store(out_ptr + row * hidden + cols, acc, mask=col_mask)
+    tl.store(out_ptr + row * out_stride + cols, acc, mask=col_mask)
 
 
 # ``weight_grad`` is a runtime branch, so the one binary the EP warm-up compiles serves both cases.
@@ -104,11 +105,16 @@ def build_inv_map(sorted_token_idx: torch.Tensor, recv_N: int, width: int) -> to
     return inv_map
 
 
-def _gather_reduce(src: torch.Tensor, inv_map: torch.Tensor, weight: torch.Tensor | None) -> torch.Tensor:
-    """``out[r] = sum_k w[j] * src[j]`` over ``j = inv_map[r, k] < len(src)``; ``w = 1`` without a weight."""
+def _gather_reduce(
+    src: torch.Tensor, inv_map: torch.Tensor, weight: torch.Tensor | None, row_pad: int
+) -> torch.Tensor:
+    """``out[r] = sum_k w[j] * src[j]`` over ``j = inv_map[r, k] < len(src)``; ``w = 1`` without a weight. ``out`` is
+    the rows of a buffer ``row_pad`` zeroed columns wider, which the DeepEP wire sends without a copy."""
     n_out, top_k = inv_map.shape
     hidden = src.shape[-1]
-    out = torch.empty((n_out, hidden), device=src.device, dtype=src.dtype)
+    buffer = torch.empty((n_out, hidden + row_pad), device=src.device, dtype=src.dtype)
+    buffer[:, hidden:] = 0
+    out = buffer[:, :hidden]
     if n_out == 0:
         return out
     src = src.contiguous()
@@ -120,6 +126,7 @@ def _gather_reduce(src: torch.Tensor, inv_map: torch.Tensor, weight: torch.Tenso
         out,
         src.shape[0],
         hidden,
+        hidden + row_pad,
         TOP_K=top_k,
         HAS_WEIGHT=weight is not None,
         BLOCK_H=_BLOCK_H,
@@ -135,11 +142,19 @@ def padded_gather_reduce(src: torch.Tensor, inv_map: torch.Tensor, weight: torch
     return torch.cat([src, pad], 0)[inv_map].sum(dim=1)
 
 
-def gather_reduce_rows(src: torch.Tensor, inv_map: torch.Tensor, weight: torch.Tensor | None = None) -> torch.Tensor:
+def gather_reduce_rows(
+    src: torch.Tensor, inv_map: torch.Tensor, weight: torch.Tensor | None = None, row_pad: int = 0
+) -> torch.Tensor:
     """Sum each output row's ``top_k`` source rows (optionally weighted) through ``inv_map``."""
     if src.is_cuda:
-        return _gather_reduce(src, inv_map, weight)
+        return _gather_reduce(src, inv_map, weight, row_pad)
     return padded_gather_reduce(src, inv_map, weight)
+
+
+def wire_row_pad(tokens: torch.Tensor) -> int:
+    """The wire padding between the rows of a DeepEP receive, which a gather-reduce headed back to the wire leaves in
+    its output."""
+    return max(tokens.stride(0) - tokens.shape[1], 0)
 
 
 class MoEGatherPermute(torch.autograd.Function):
@@ -148,12 +163,13 @@ class MoEGatherPermute(torch.autograd.Function):
     @staticmethod
     def forward(ctx, tokens: torch.Tensor, sorted_token_idx: torch.Tensor, inv_map: torch.Tensor):
         ctx.save_for_backward(inv_map)
+        ctx.row_pad = wire_row_pad(tokens)
         return tokens.index_select(0, sorted_token_idx)
 
     @staticmethod
     def backward(ctx, grad_sorted):
         (inv_map,) = ctx.saved_tensors
-        return gather_reduce_rows(grad_sorted, inv_map), None, None
+        return gather_reduce_rows(grad_sorted, inv_map, row_pad=ctx.row_pad), None, None
 
 
 def _weighted_unpermute_grads(grad_out, weights, sorted_token_idx, expert_out=None):
@@ -189,12 +205,12 @@ class MoEWeightedUnpermute(torch.autograd.Function):
     ``weights`` needs a gradient, the one gradient that reads it."""
 
     @staticmethod
-    def forward(ctx, expert_out, weights, sorted_token_idx, inv_map):
+    def forward(ctx, expert_out, weights, sorted_token_idx, inv_map, row_pad=0):
         # The backward kernel indexes both by row with unit strides.
         expert_out, weights = expert_out.contiguous(), weights.contiguous()
         ctx.weight_grad = ctx.needs_input_grad[1]
         ctx.save_for_backward(expert_out if ctx.weight_grad else None, weights, sorted_token_idx.contiguous())
-        return gather_reduce_rows(expert_out, inv_map, weights)
+        return gather_reduce_rows(expert_out, inv_map, weights, row_pad)
 
     @staticmethod
     def backward(ctx, grad_out):
@@ -203,11 +219,11 @@ class MoEWeightedUnpermute(torch.autograd.Function):
             gathered = grad_out.index_select(0, sorted_token_idx)
             grad_expert = gathered * weights.unsqueeze(-1).to(gathered.dtype)
             if not ctx.weight_grad:
-                return grad_expert, None, None, None
+                return grad_expert, None, None, None, None
             accumulate = torch.promote_types(expert_out.dtype, torch.float32)  # fp32 at least, fp64 kept
             grad_weights = (gathered.to(accumulate) * expert_out.to(accumulate)).sum(-1)
-            return grad_expert, grad_weights.to(weights.dtype), None, None
-        return *_weighted_unpermute_grads(grad_out, weights, sorted_token_idx, expert_out), None, None
+            return grad_expert, grad_weights.to(weights.dtype), None, None, None
+        return *_weighted_unpermute_grads(grad_out, weights, sorted_token_idx, expert_out), None, None, None
 
 
 class MoEUnreadExpertOutput(torch.autograd.Function):

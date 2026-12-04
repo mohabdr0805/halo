@@ -21,6 +21,7 @@ from halo.kernels.moe_permute import (
     MoEUnreadExpertOutput,
     MoEWeightedUnpermute,
     warm_permute_kernels,
+    wire_row_pad,
 )
 from halo.kernels.moe_route_sort import RECEIVE_COUNTS_DISAGREE, sort_routing_by_expert, warm_route_sort_kernels
 from halo.models.gradient_checkpointing import active_recompute_scope
@@ -265,7 +266,11 @@ class EPExpertComputeMixin:
             expert_out = self._grouped_expert_ffn(sorted_tokens, offs, sorted_expert_ids, output_dtype)
 
         return MoEWeightedUnpermute.apply(
-            expert_out.to(output_dtype).contiguous(), sorted_weights.to(output_dtype), sorted_token_idx, inv_map
+            expert_out.to(output_dtype).contiguous(),
+            sorted_weights.to(output_dtype),
+            sorted_token_idx,
+            inv_map,
+            wire_row_pad(tokens),
         )
 
     def _expert_output_is_unread(self) -> bool:

@@ -152,6 +152,16 @@ def test_gather_reduce_takes_a_strided_weight():
     assert max_abs_rel_err(gather_reduce_rows(src, inv_map, weight), expected) < 1e-5
 
 
+def test_gather_reduce_lays_its_rows_out_at_the_wire_width():
+    generator = torch.Generator(device="cuda").manual_seed(3)
+    token_idx, inv_map = _routing(65, 4, 130, generator)
+    src = torch.randn(130, 300, generator=generator, device="cuda", dtype=torch.bfloat16)
+    padded = gather_reduce_rows(src, inv_map, row_pad=84)
+    assert padded.stride() == (384, 1) and torch.equal(padded, gather_reduce_rows(src, inv_map))
+    wire = padded.as_strided((65, 384), (384, 1))
+    assert torch.count_nonzero(wire[:, 300:]) == 0
+
+
 def test_empty_dispatch():
     inv_map = torch.zeros(0, 8, dtype=torch.long, device="cuda")
     out = MoEWeightedUnpermute.apply(
@@ -224,6 +234,11 @@ def run(ctx) -> dict:
             )
     record_check(
         checks, "an_unread_expert_output_keeps_its_gradients", test_an_unread_expert_output_keeps_its_gradients
+    )
+    record_check(
+        checks,
+        "gather_reduce_lays_its_rows_out_at_the_wire_width",
+        test_gather_reduce_lays_its_rows_out_at_the_wire_width,
     )
     record_check(checks, "weighted_unpermute_takes_strided_inputs", test_weighted_unpermute_takes_strided_inputs)
     for dtype, _ in DTYPE_TOLS:
