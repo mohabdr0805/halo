@@ -9,6 +9,7 @@ import torch
 import triton
 import triton.language as tl
 from torch.autograd.function import once_differentiable
+from triton.language.extra.cuda import libdevice
 
 # Rows of l (or s) per block, and the dot's precision ("ieee": plain fp32, no TF32).
 _BL, _PREC = 32, "ieee"
@@ -28,11 +29,12 @@ def _decay(acum_ptr, a_off, rl, rs, H):
     return tl.exp(tl.where(rl[:, None] >= rs[None, :], seg, float("-inf")))
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["s_row"])
 def _apply_kernel(
     v_ptr, acum_ptr, g_ptr, out_ptr,
     L: tl.constexpr, H: tl.constexpr, G: tl.constexpr, P: tl.constexpr, BL: tl.constexpr, PREC: tl.constexpr,
-    TRANSPOSE: tl.constexpr,
+    TRANSPOSE: tl.constexpr, product=None, other=None, scale=None, w_ptr=None, s_row=0,
+    JOINT: tl.constexpr = False, SKIP: tl.constexpr = False,
 ):  # fmt: skip
     # out[l] = sum_{s <= l} M[l, s] v[s], y from x; TRANSPOSE: out[s] = sum_{l >= s} M[l, s] v[l], dx from dy.
     bc = tl.program_id(0).to(tl.int64)
@@ -57,7 +59,23 @@ def _apply_kernel(
             m = tl.trans(m)
         v = tl.load(v_ptr + x_off + rv[:, None] * (H * P) + rp[None, :])
         acc += tl.dot(m, v, input_precision=PREC)
-    tl.store(out_ptr + x_off + ro[:, None] * (H * P) + rp[None, :], acc)
+    offs = x_off + ro[:, None] * (H * P) + rp[None, :]
+    if JOINT:
+        # cuBLAS multiplied all heads of a group together; each thread reads its row of the result transposed.
+        t = tl.load(product + ((bc * H + h) * P + rp[None, :]) * L + ro[:, None])
+        a = tl.load(acum_ptr + a_off + ro * H)
+        if TRANSPOSE:
+            a = tl.load(acum_ptr + a_off + (L - 1) * H) - a
+        # Round the read-out before adding the diagonal, as the inter-chunk kernel does.
+        t = libdevice.mul_rn(t, tl.exp(a.to(tl.float32))[:, None])
+        if TRANSPOSE:
+            x = tl.load(other + offs)
+            tl.store(w_ptr + a_off + ro * H, tl.sum(x * t, axis=1))
+        acc += t
+        if SKIP:
+            hs = tl.load(other + (bc * L + ro[:, None]) * s_row + h * P + rp[None, :]).to(tl.float32)
+            acc = tl.fma(tl.load(scale + h), hs, acc)
+    tl.store(out_ptr + offs, acc)
 
 
 @triton.jit
@@ -124,16 +142,35 @@ class _SSDIntra(torch.autograd.Function):
     @once_differentiable
     def backward(ctx, dy: torch.Tensor):
         x, acum, G = ctx.saved_tensors
-        batch, chunks, length, heads = acum.shape
         dy = dy.contiguous()
-        dx, dG = _apply(dy, acum, G, transpose=True), torch.zeros_like(G)
-        part = torch.zeros(batch * chunks, length // _BL, length, heads, device=x.device, dtype=torch.float32)
-        _dgda_kernel[(batch * chunks, G.shape[2], length // _BL)](
-            dy, x, acum, G, dG, part,
-            L=length, H=heads, G=G.shape[2], P=x.shape[-1], BL=_BL, PREC=_PREC,
-            num_warps=_DGDA_WARPS, num_stages=_DGDA_STAGES,
-        )  # fmt: skip
-        return dx, part.sum(1).view(acum.shape), None, dG
+        dx = _apply(dy, acum, G, transpose=True)
+        dG, da = gram_grads(dy, x, acum, G)
+        return dx, da, None, dG
+
+
+def gram_grads(dy, x, acum, G):
+    batch, chunks, length, heads = acum.shape
+    dG = torch.zeros_like(G)
+    part = torch.zeros(batch * chunks, length // _BL, length, heads, device=x.device, dtype=torch.float32)
+    _dgda_kernel[(batch * chunks, G.shape[2], length // _BL)](
+        dy, x, acum, G, dG, part,
+        L=length, H=heads, G=G.shape[2], P=x.shape[-1], BL=_BL, PREC=_PREC,
+        num_warps=_DGDA_WARPS, num_stages=_DGDA_STAGES,
+    )  # fmt: skip
+    return dG, part.sum(1).view(acum.shape)
+
+
+def joint_apply(v, acum, G, product, other, D, w=None):
+    """The diagonal contraction plus the inter-chunk projection in ``product``. With ``w`` write dx and the
+    inter-chunk dx's dot with x; otherwise the read-out, adding the residual from ``other`` when ``D`` is set."""
+    batch, chunks, length, heads, head_dim = v.shape
+    out = torch.empty_like(v)
+    _apply_kernel[(batch * chunks, heads, length // _BL)](
+        v, acum, G, out, L=length, H=heads, G=G.shape[2], P=head_dim, BL=_BL, PREC=_PREC, TRANSPOSE=w is not None,
+        product=product, other=other, scale=D, w_ptr=w, s_row=other.stride(0) if D is not None else 0,
+        JOINT=True, SKIP=D is not None, num_warps=_WARPS, num_stages=_STAGES,
+    )  # fmt: skip
+    return out
 
 
 def cumulative_decay(a: torch.Tensor) -> torch.Tensor:

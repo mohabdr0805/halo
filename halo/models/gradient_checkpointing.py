@@ -54,6 +54,13 @@ class RecomputeScope:
         """The reentrant checkpoint runs its first pass without grad, and reads no value of the second's output."""
         return self.is_recompute and not self._first_pass_grad
 
+    def reentrant_replay_slot(self, owner: object, name: str) -> dict | None:
+        """Optional memoization for reentrant training: write on the forward, read on the first recompute. With
+        retain_graph a later backward re-enters this frame *after* its slots were released; recompute normally."""
+        if not self.grad_enabled or self._first_pass_grad or self._pass > 2:
+            return None
+        return self.slot(owner, name)
+
     def slot(self, owner: object, name: str) -> dict:
         key = (id(owner), name)
         index = self._cursors.get(key, 0)

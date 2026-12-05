@@ -21,7 +21,7 @@ from halo.kernels.ssd_edges import scan_in
 from halo.kernels.ssd_inter import ssd_inter
 from halo.kernels.ssd_intra import cumulative_decay, ssd_intra
 from halo.models.attention.tensor_memo import TensorMemo
-from halo.models.gradient_checkpointing import patch_layer_forward
+from halo.models.gradient_checkpointing import active_recompute_scope, patch_layer_forward
 from halo.models.kernel_warmups import register_kernel_warmup
 from halo.models.row_documents import row_documents
 from halo.models.unread_projection import unread_projections
@@ -98,6 +98,20 @@ def _edge_kernels_fit(hidden_states, D, chunk_size, state_size, groups, plain: b
     return _intra_kernel_fits(chunked, heads // groups) and _inter_kernel_fits(chunked, state_size)
 
 
+# Only a small reentrant scan retains the read-out and entering states across the checkpoint boundary. With one
+# Lightning microbatch in flight this costs 5.80 GiB across 23 mixers at 8k x 1, and zero at the long-context peak.
+_READOUT_CACHE_BYTES = 272 * 2**20
+
+
+def _joint_scan_fits(x, groups, state):
+    """The group-folded IEEE bmm + diagonal kernel layout measured on Hopper. No change to a TF32-enabled matmul."""
+    return (
+        (*x.shape[2:], groups, state) == (128, 64, 64, 8, 128)
+        and torch.get_float32_matmul_precision() == "highest"
+        and torch.cuda.get_device_capability(x.device)[0] == 9
+    )
+
+
 def _passed_states(states: torch.Tensor, decays: torch.Tensor, previous: torch.Tensor) -> torch.Tensor:
     """The state entering each chunk and the one past the last, from each chunk's own state and total log decay."""
     decay_chunk = nemotron_modeling.segment_sum(F.pad(decays, (1, 0)))
@@ -146,12 +160,12 @@ def _grouped_chunk_scan(
         residual = D[..., None] * padded
         scan_input = hidden_states * dt[..., None]
 
-    x, A, B, C = (
-        nemotron_modeling.reshape_into_chunks(tensor, pad_size, chunk_size)
-        if pad_size
-        else tensor.reshape(batch, -1, chunk_size, *tensor.shape[2:])
-        for tensor in (scan_input, A.float() * dt, B.float(), C.float())
-    )
+    def in_chunks(tensor):
+        if pad_size:
+            return nemotron_modeling.reshape_into_chunks(tensor, pad_size, chunk_size)
+        return tensor.reshape(batch, -1, chunk_size, *tensor.shape[2:])
+
+    x, A = in_chunks(scan_input), in_chunks(A.float() * dt)
     del scan_input
     chunks = x.shape[1]
     kernels = _intra_kernel_fits(x, heads_per_group)
@@ -160,10 +174,25 @@ def _grouped_chunk_scan(
     if edges and not fused:
         raise RuntimeError("The scan's edge kernels ran without its own: the residual holds no value.")
     acum = cumulative_decay(A) if kernels else None
-    y_diag = ssd_intra(x, A, acum, B, C) if kernels else None
+    gram = replay = None
+    if fused and _joint_scan_fits(x, groups, state_size):
+        # Convert the conv's slices straight into the layout of the three cuBLAS projections, rather than casting
+        # and then copying them for every contraction. The state and group reductions read this same layout.
+        B, C = (
+            in_chunks(t).transpose(2, 3).to(dtype=torch.float32, memory_format=torch.contiguous_format) for t in (B, C)
+        )
+        gram = torch.matmul(C, B.transpose(-1, -2))
+        y_diag = None
+        cache_bytes = x.nbytes + batch * (chunks + 1) * heads * head_dim * state_size * 4
+        scope = active_recompute_scope()
+        if scope is not None and cache_bytes <= _READOUT_CACHE_BYTES:
+            replay = scope.reentrant_replay_slot(_grouped_chunk_scan, "readout")
+    else:
+        B, C = in_chunks(B.float()), in_chunks(C.float())
+        y_diag = ssd_intra(x, A, acum, B, C) if kernels else None
     if fused:
         skip = (residual, hidden_states, D) if edges else None
-        y, final_state = ssd_inter(x, A, acum, B, C, y_diag, chunk_owner, skip)
+        y, final_state = ssd_inter(x, A, acum, B, C, y_diag, chunk_owner, skip, replay, gram)
         output = y.reshape(batch, -1, heads, head_dim)
         if not edges:
             output = output + residual
@@ -408,11 +437,18 @@ def _warm_mixer_kernels(
         if inter:
             owner = torch.arange(2, device=device)
             outputs += [ssd_inter(x, a, acum, B, C, outputs[0], chunk_owner)[0] for chunk_owner in (None, owner)]
+    joint = inter and _joint_scan_fits(x, groups, state)
+    if joint:
+        Bg, Cg = B.transpose(2, 3).contiguous(), C.transpose(2, 3).contiguous()
+        gram = torch.matmul(Cg, Bg.transpose(-1, -2))
+        outputs.append(ssd_inter(x, a, acum, Bg, Cg, None, gram=gram)[0])
     if inter and gate_dtype in _KERNEL_DTYPES:  # the scan's two ends, on the conv's dtype
         hidden, dt = leaf(1, 2 * chunk, heads, head_dim, dtype=gate_dtype), leaf(1, 2 * chunk, heads)
         scan_input, residual = scan_in(hidden, dt, leaf(heads))
         skip = (residual, hidden, leaf(heads))
         outputs.append(ssd_inter(scan_input.view(x.shape), a, acum, B, C, outputs[0], None, skip)[0])
+        if joint:
+            outputs.append(ssd_inter(scan_input.view(x.shape), a, acum, Bg, Cg, None, skip=skip, gram=gram)[0])
     if gate_dtype in _KERNEL_DTYPES:
         features = heads * head_dim
         scan_output, gate = leaf(2 * chunk, features), leaf(2 * chunk, features, dtype=gate_dtype)
