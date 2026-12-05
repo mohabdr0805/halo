@@ -137,6 +137,53 @@ def _loss_chunk_budget(tokens: int) -> int:
     return min(8, max(1, _LOSS_BUDGET_TOKENS // max(1, tokens)))
 
 
+def _chunk_rows(tokens: int, budget: int, vocab: int, width: int) -> int:
+    """The rows of one of Liger's chunks, as its fused loss cuts ``tokens`` under ``chunk_mem_const``."""
+    chunks = -(-vocab // (budget * width))
+    return min(1 << (-(-tokens // chunks) - 1).bit_length(), tokens)
+
+
+def _trained_chunk_budget(tokens: int, trained: int, vocab: int, width: int) -> int:
+    """The budget under which the ``trained`` positions of a row of ``tokens`` are cut into chunks as long as the whole
+    row's: Liger rounds a chunk up to a power of two, so fewer positions under the row's own budget can fall to chunks
+    half as long and almost twice as many, each one a read and a write of the head's whole gradient."""
+    budget = _loss_chunk_budget(tokens)
+    rows = min(_chunk_rows(tokens, budget, vocab, width), trained)
+    wider = (b for b in range(budget, 4 * budget + 1) if _chunk_rows(trained, b, vocab, width) >= rows)
+    return next(wider, budget)
+
+
+class _SelectRows(torch.autograd.Function):
+    """``rows[index]`` for an index without repeats; the backward writes each gradient row once, with no atomic."""
+
+    @staticmethod
+    def forward(ctx, rows: torch.Tensor, index: torch.Tensor) -> torch.Tensor:
+        ctx.save_for_backward(index)
+        ctx.count = rows.shape[0]
+        return rows.index_select(0, index)
+
+    @staticmethod
+    def backward(ctx, grad: torch.Tensor):
+        (index,) = ctx.saved_tensors
+        return grad.new_zeros((ctx.count, *grad.shape[1:])).index_copy_(0, index, grad), None
+
+
+def _trained_positions(hidden_states: torch.Tensor, labels, shift_labels, ignore_index: int):
+    """The positions whose shifted label is trained on, and their labels. The fused loss projects every position onto
+    the vocabulary, forward and twice backward, and a position with an ignored label adds a zero to the loss and to
+    each gradient: under ``train_on_completions_only`` those are the prompt's. Their count is read back from the
+    device, as the fused loss reads it right after."""
+    if shift_labels is None:
+        # As LigerForCausalLMLoss shifts them: token < n predicts n.
+        shift_labels = F.pad(labels, (0, 1), value=ignore_index)[..., 1:]
+    flat_labels = shift_labels.reshape(-1).to(hidden_states.device)
+    trained = (flat_labels != ignore_index).nonzero(as_tuple=True)[0]
+    if trained.numel() in (0, flat_labels.numel()):
+        return hidden_states, None, shift_labels.contiguous()
+    rows = _SelectRows.apply(hidden_states.reshape(-1, hidden_states.shape[-1]), trained)
+    return rows, None, flat_labels.index_select(0, trained)
+
+
 def _fused_causal_lm_loss(
     model: nn.Module, transform, hidden_states: torch.Tensor, labels, shift_labels, kwargs: dict
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
@@ -154,6 +201,11 @@ def _fused_causal_lm_loss(
     fused_hidden_states = transform.scale_hidden(hidden_states)
     if transform.logit_scale is not None:
         fused_hidden_states = fused_hidden_states * transform.logit_scale
+    tokens = fused_hidden_states.shape[:-1].numel()
+    fused_hidden_states, labels, shift_labels = _trained_positions(
+        fused_hidden_states, labels, shift_labels, kwargs.get("ignore_index", LABEL_IGNORE_INDEX)
+    )
+    trained = fused_hidden_states.shape[:-1].numel()
     result = LigerForCausalLMLoss(
         hidden_states=fused_hidden_states,
         lm_head_weight=model.lm_head.weight,
@@ -162,7 +214,7 @@ def _fused_causal_lm_loss(
         # Off the head, as a composite wrapper's `config.hidden_size` is the wrapper's.
         hidden_size=model.lm_head.weight.shape[-1],
         # The caller's own budget wins.
-        **{"chunk_mem_const": _loss_chunk_budget(fused_hidden_states.shape[:-1].numel()), **kwargs},
+        **{"chunk_mem_const": _trained_chunk_budget(tokens, trained, *model.lm_head.weight.shape), **kwargs},
     )
     loss, _, token_accuracy, _ = unpack_cross_entropy_result(result)
     return loss, token_accuracy
