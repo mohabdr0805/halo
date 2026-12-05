@@ -11,15 +11,24 @@ from halo.kernels.fused_glu import fused_glu_enabled
 _BLOCK = 1024
 
 
-# ``size`` changes every step; see ``fused_glu._glu_fwd_kernel``.
-@triton.jit(do_not_specialize=["size"])
-def _relu2_kernel(x_ptr, grad_ptr, out_ptr, size, BACKWARD: tl.constexpr, BLOCK: tl.constexpr):
+@triton.jit
+def _relu2_tile(x_ptr, grad_ptr, out_ptr, offs, mask, BACKWARD: tl.constexpr):
     # In fp32, where a product of two bf16 values is exact; zero at x <= 0 whatever the gradient, as torch's threshold.
-    offs = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
-    mask = offs < size
     x = tl.load(x_ptr + offs, mask=mask).to(tl.float32)
     out = 2.0 * x * tl.load(grad_ptr + offs, mask=mask).to(tl.float32) if BACKWARD else x * x
     tl.store(out_ptr + offs, tl.where(x <= 0.0, 0.0, out), mask=mask)
+
+
+# Only the last program needs predicates. Without them on the main path the loads and stores vectorize even though
+# the kernel doesn't specialize on the changing receive size.
+@triton.jit(do_not_specialize=["size"])
+def _relu2_kernel(x_ptr, grad_ptr, out_ptr, size, BACKWARD: tl.constexpr, BLOCK: tl.constexpr):
+    pid = tl.program_id(0)
+    offs = pid.to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
+    if pid == tl.num_programs(0) - 1:
+        _relu2_tile(x_ptr, grad_ptr, out_ptr, offs, offs < size, BACKWARD)
+    else:
+        _relu2_tile(x_ptr, grad_ptr, out_ptr, offs, None, BACKWARD)
 
 
 def _launch(x: torch.Tensor, grad: torch.Tensor | None = None) -> torch.Tensor:
