@@ -1,4 +1,4 @@
-# Two H200 (Modal), one container, 2026-12-05 (172a4cf0), medians of 15 passes, 3 rounds (min to max of the rounds).
+# Two H200 (Modal), one container, 2026-12-05 (172a4cf0), rank 0's medians of 15 passes, 3 rounds (min to max of the rounds).
   1024 stock                       5.97 ms (5.87 to 6.81)
   1024 + relu2 kernel              5.91 ms (5.79 to 5.95)
   1024 + unread expert output      5.67 ms (5.64 to 5.87)

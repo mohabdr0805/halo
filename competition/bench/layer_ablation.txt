@@ -1,4 +1,4 @@
-# H200 (Modal), one container, 2026-12-05 (172a4cf0), medians of 15 passes, 3 rounds (min to max of the rounds).
+# H200 (Modal), one container, 2026-12-05 (172a4cf0), the layer's forward and backward with its loss and a copy of its gradients, medians of 15 passes, 3 rounds (min to max of the rounds).
   1024 einsum scan             7.33 ms (6.87 to 7.58)
   1024 + scan kernels          5.63 ms (5.63 to 5.66)
   1024 + gated norm            5.41 ms (5.33 to 5.49)
