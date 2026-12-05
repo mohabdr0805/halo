@@ -1,37 +1,58 @@
-# H200 (Modal), one container, 2026-12-05 (172a4cf0), the layer's forward and backward with its loss and a copy of its gradients, medians of 15 passes, 3 rounds (min to max of the rounds).
-  1024 einsum scan             7.33 ms (6.87 to 7.58)
-  1024 + scan kernels          5.63 ms (5.63 to 5.66)
-  1024 + gated norm            5.41 ms (5.33 to 5.49)
-  1024 + unread projection     5.37 ms (5.27 to 5.37)
-  1024 + scan ends             5.19 ms (5.19 to 5.27)
-  1024 fused loss, chunk_mem_const 1:   30.81 ms
-  1024 fused loss, chunk_mem_const 8:    5.14 ms
-  8192 einsum scan            27.11 ms (27.10 to 27.11)
-  8192 + scan kernels         15.59 ms (15.59 to 15.61)
-  8192 + gated norm           13.14 ms (13.14 to 13.16)
-  8192 + unread projection    12.94 ms (12.93 to 12.95)
-  8192 + scan ends            11.52 ms (11.52 to 11.52)
-  8192 fused loss, chunk_mem_const 1:   38.03 ms
-  8192 fused loss, chunk_mem_const 8:   28.26 ms
- 16384 einsum scan            53.67 ms (53.66 to 53.68)
- 16384 + scan kernels         29.75 ms (29.75 to 29.75)
- 16384 + gated norm           25.00 ms (24.99 to 25.05)
- 16384 + unread projection    24.57 ms (24.55 to 24.59)
- 16384 + scan ends            21.80 ms (21.79 to 21.83)
- 16384 fused loss, chunk_mem_const 1:   64.76 ms
- 16384 fused loss, chunk_mem_const 4:   57.35 ms
- 49152 einsum scan           166.78 ms (166.51 to 166.94)
- 49152 + scan kernels         86.46 ms (86.45 to 86.55)
- 49152 + gated norm           72.66 ms (72.65 to 72.68)
- 49152 + unread projection    71.31 ms (71.26 to 71.38)
- 49152 + scan ends            63.64 ms (63.42 to 63.89)
- 49152 fused loss, chunk_mem_const 1:  175.88 ms
- 49152 fused loss, chunk_mem_const 1:  175.63 ms
+# H200 (Modal), one container, 2026-12-05 (02aa241a), the layer's forward and backward with its loss and a copy of its gradients, medians of 15 passes, 3 rounds (min to max of the rounds). The loss's peak is its allocation above its inputs, after the timed passes.
+  1024 einsum scan             6.86 ms (6.79 to 6.95)
+  1024 + scan kernels          5.14 ms (5.06 to 5.15)
+  1024 + gated norm            4.80 ms (4.79 to 4.89)
+  1024 + unread projection     4.93 ms (4.85 to 5.00)
+  1024 + scan ends             4.91 ms (4.83 to 4.92)
+  1024 fused loss, chunk_mem_const 1:   30.75 ms, peak   685 MiB above its inputs
+  1024 fused loss, chunk_mem_const 8:    5.00 ms, peak   741 MiB above its inputs
+  2048 einsum scan             8.15 ms (8.14 to 8.24)
+  2048 + scan kernels          5.55 ms (5.54 to 5.68)
+  2048 + gated norm            5.24 ms (5.22 to 5.33)
+  2048 + unread projection     5.27 ms (5.22 to 5.46)
+  2048 + scan ends             5.34 ms (5.28 to 5.37)
+  2048 fused loss, chunk_mem_const 1:   31.44 ms, peak   699 MiB above its inputs
+  2048 fused loss, chunk_mem_const 8:    7.95 ms, peak   811 MiB above its inputs
+  4096 einsum scan            14.18 ms (14.17 to 14.21)
+  4096 + scan kernels          8.44 ms (8.43 to 8.45)
+  4096 + gated norm            7.17 ms (7.17 to 7.19)
+  4096 + unread projection     7.07 ms (7.07 to 7.08)
+  4096 + scan ends             6.48 ms (6.43 to 6.50)
+  4096 fused loss, chunk_mem_const 1:   32.13 ms, peak   726 MiB above its inputs
+  4096 fused loss, chunk_mem_const 8:   14.82 ms, peak   950 MiB above its inputs
+  8192 einsum scan            27.00 ms (27.00 to 27.00)
+  8192 + scan kernels         15.51 ms (15.51 to 15.52)
+  8192 + gated norm           13.06 ms (13.06 to 13.07)
+  8192 + unread projection    12.86 ms (12.84 to 12.86)
+  8192 + scan ends            11.44 ms (11.44 to 11.44)
+  8192 fused loss, chunk_mem_const 1:   37.78 ms, peak   778 MiB above its inputs
+  8192 fused loss, chunk_mem_const 8:   27.99 ms, peak  1226 MiB above its inputs
+ 16384 einsum scan            53.54 ms (53.52 to 53.56)
+ 16384 + scan kernels         29.62 ms (29.62 to 29.64)
+ 16384 + gated norm           24.91 ms (24.89 to 24.91)
+ 16384 + unread projection    24.48 ms (24.46 to 24.48)
+ 16384 + scan ends            21.69 ms (21.69 to 21.70)
+ 16384 fused loss, chunk_mem_const 1:   64.69 ms, peak   884 MiB above its inputs
+ 16384 fused loss, chunk_mem_const 4:   56.14 ms, peak  1268 MiB above its inputs
+ 32768 einsum scan           107.50 ms (107.48 to 107.57)
+ 32768 + scan kernels         57.68 ms (57.67 to 57.74)
+ 32768 + gated norm           48.33 ms (48.33 to 48.45)
+ 32768 + unread projection    47.53 ms (47.48 to 47.57)
+ 32768 + scan ends            42.20 ms (42.19 to 42.23)
+ 32768 fused loss, chunk_mem_const 1:  116.42 ms, peak  1096 MiB above its inputs
+ 32768 fused loss, chunk_mem_const 2:  113.88 ms, peak  1352 MiB above its inputs
+ 49152 einsum scan           166.10 ms (165.95 to 166.24)
+ 49152 + scan kernels         86.26 ms (86.25 to 86.29)
+ 49152 + gated norm           72.25 ms (72.20 to 72.34)
+ 49152 + unread projection    71.00 ms (70.95 to 71.01)
+ 49152 + scan ends            63.16 ms (62.94 to 63.22)
+ 49152 fused loss, chunk_mem_const 1:  174.62 ms, peak  1180 MiB above its inputs
+ 49152 fused loss, chunk_mem_const 1:  175.39 ms, peak  1180 MiB above its inputs
 
 # The base commit (db5cca3f) and this tree, same layer, same job, three alternating runs each:
-== base 1 1024: wall 6.62 b2b 7.00 launches 363 peak 632 MiB | 8192: wall 27.62 b2b 27.38 launches 371 peak 3788 MiB | 16384: wall 54.68 b2b 54.43 launches 371 peak 7405 MiB | 49152: wall 169.80 b2b 169.36 launches 371 peak 21914 MiB
-== head 1 1024: wall 4.91 b2b 4.89 launches 183 peak 367 MiB | 8192: wall 11.47 b2b 11.22 launches 182 peak 1747 MiB | 16384: wall 21.76 b2b 21.49 launches 182 peak 3327 MiB | 49152: wall 63.40 b2b 63.17 launches 183 peak 9652 MiB
-== head 2 1024: wall 5.03 b2b 5.05 launches 183 peak 367 MiB | 8192: wall 11.48 b2b 11.22 launches 182 peak 1747 MiB | 16384: wall 21.78 b2b 21.49 launches 182 peak 3327 MiB | 49152: wall 63.33 b2b 63.08 launches 183 peak 9652 MiB
-== base 2 1024: wall 7.05 b2b 7.09 launches 363 peak 632 MiB | 8192: wall 27.59 b2b 27.32 launches 371 peak 3788 MiB | 16384: wall 54.67 b2b 54.37 launches 371 peak 7405 MiB | 49152: wall 169.83 b2b 169.29 launches 371 peak 21914 MiB
-== base 3 1024: wall 6.90 b2b 7.37 launches 363 peak 632 MiB | 8192: wall 27.62 b2b 27.36 launches 371 peak 3788 MiB | 16384: wall 54.70 b2b 54.41 launches 371 peak 7405 MiB | 49152: wall 169.92 b2b 169.31 launches 371 peak 21914 MiB
-== head 3 1024: wall 5.05 b2b 5.14 launches 183 peak 367 MiB | 8192: wall 11.50 b2b 11.23 launches 182 peak 1747 MiB | 16384: wall 21.76 b2b 21.49 launches 182 peak 3327 MiB | 49152: wall 63.27 b2b 63.15 launches 183 peak 9652 MiB
+== base 1 1024: wall 6.68 b2b 6.53 launches 363 peak 632 MiB | 8192: wall 27.57 b2b 27.37 launches 371 peak 3788 MiB | 16384: wall 54.61 b2b 54.39 launches 371 peak 7405 MiB | 49152: wall 169.31 b2b 168.87 launches 371 peak 21914 MiB
+== head 1 1024: wall 4.71 b2b 4.68 launches 183 peak 367 MiB | 8192: wall 11.47 b2b 11.24 launches 182 peak 1747 MiB | 16384: wall 21.74 b2b 21.49 launches 182 peak 3327 MiB | 49152: wall 63.06 b2b 62.86 launches 183 peak 9652 MiB
+== head 2 1024: wall 4.64 b2b 4.56 launches 183 peak 367 MiB | 8192: wall 11.47 b2b 11.23 launches 182 peak 1747 MiB | 16384: wall 21.71 b2b 21.48 launches 182 peak 3327 MiB | 49152: wall 62.98 b2b 62.86 launches 183 peak 9652 MiB
+== base 2 1024: wall 6.56 b2b 6.61 launches 363 peak 632 MiB | 8192: wall 27.54 b2b 27.31 launches 371 peak 3788 MiB | 16384: wall 54.61 b2b 54.33 launches 371 peak 7405 MiB | 49152: wall 168.87 b2b 168.90 launches 371 peak 21914 MiB
+== base 3 1024: wall 6.58 b2b 6.60 launches 363 peak 632 MiB | 8192: wall 27.55 b2b 27.34 launches 371 peak 3788 MiB | 16384: wall 54.57 b2b 54.36 launches 371 peak 7405 MiB | 49152: wall 168.97 b2b 168.92 launches 371 peak 21914 MiB
+== head 3 1024: wall 4.56 b2b 4.52 launches 183 peak 367 MiB | 8192: wall 11.43 b2b 11.21 launches 182 peak 1747 MiB | 16384: wall 21.68 b2b 21.46 launches 182 peak 3327 MiB | 49152: wall 62.95 b2b 62.86 launches 183 peak 9652 MiB

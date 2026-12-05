@@ -1,6 +1,6 @@
 """What each change brings on one GPU, at Lightning's shape: a Mamba layer's forward and backward under a reentrant
 checkpoint, one change after the other in an order that alternates between rounds, then the fused loss with Liger's
-chunks and with ours. Run from the repository's root :
+chunks and with ours, its time and its peak memory. Run from the repository's root :
 MASTER_PORT=29511 torchrun --nproc_per_node=1 competition/bench/layer_ablation.py 1024 8192 16384"""
 
 import functools
@@ -78,7 +78,13 @@ def loss(tokens: int) -> None:
 
     for budget in (1, _loss_chunk_budget(tokens)):
         wall = timed(functools.partial(run, budget))
-        log(f"{tokens:6d} fused loss, chunk_mem_const {budget}: {wall:7.2f} ms")
+        torch.cuda.reset_peak_memory_stats()
+        inputs = torch.cuda.memory_allocated()
+        run(budget)
+        extra = (torch.cuda.max_memory_allocated() - inputs) / 2**20
+        log(
+            f"{tokens:6d} fused loss, chunk_mem_const {budget}: {wall:7.2f} ms, peak {extra:5.0f} MiB above its inputs"
+        )
 
 
 for tokens in [int(argument) for argument in sys.argv[1:]] or [1024, 8192, 16384]:
