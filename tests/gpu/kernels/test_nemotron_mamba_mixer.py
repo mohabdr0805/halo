@@ -20,6 +20,7 @@ from halo.models.families.nemotron_h import apply_nemotron_h_patches, warm_nemot
 from halo.models.gradient_checkpointing import scoped_checkpoint_func
 from tests.common.harness import gpu_test_main, record_check
 from tests.common.models import NEMOTRON_H_RELEASE_TEXT_CONFIG
+from tests.common.nemotron_h import nemotron_h_lightning_config
 from tests.common.numerics import fro_rel_err, max_abs_rel_err
 from tests.common.rank_log import log
 
@@ -51,10 +52,13 @@ _GC_GRAD_REL = 5e-3
 _RECOMPUTE_MB_PER_TOKEN = 0.85
 _TIMED_PASSES = 5
 
+# The config of the blocks under test: the release's, then Lightning's for the checks that ``run`` repeats.
+_config = NEMOTRON_H_RELEASE_TEXT_CONFIG
+
 
 def _block(device: torch.device) -> nemotron_modeling.NemotronHBlock:
     torch.manual_seed(_SEED)
-    config = NemotronHConfig(**NEMOTRON_H_RELEASE_TEXT_CONFIG)
+    config = NemotronHConfig(**_config)
     config._attn_implementation = "sdpa"
     block = nemotron_modeling.NemotronHBlock(config, layer_idx=_LAYER)
     assert isinstance(block.mixer, nemotron_modeling.NemotronHMamba2Mixer), "the release's layer 0 is Mamba"
@@ -65,7 +69,7 @@ def _block(device: torch.device) -> nemotron_modeling.NemotronHBlock:
 
 def _hidden(tokens: int, device: torch.device) -> torch.Tensor:
     generator = torch.Generator(device=device).manual_seed(_SEED)
-    hidden_size = NEMOTRON_H_RELEASE_TEXT_CONFIG["hidden_size"]
+    hidden_size = _config["hidden_size"]
     return torch.randn(1, tokens, hidden_size, generator=generator, device=device, dtype=torch.bfloat16)
 
 
@@ -582,6 +586,33 @@ def run(ctx):
         )
     metrics = {"layer_ms[whole_row]": _layer_milliseconds(device, None)}
     metrics.update({f"layer_ms[{name}]": _layer_milliseconds(device, lengths) for name, lengths in _DOCUMENTS.items()})
+    # Lightning's 64 heads take the scan's one projection per group, which the release's 128 don't.
+    global _config
+    _config = nemotron_h_lightning_config()
+    for check in (
+        test_the_warm_up_leaves_no_kernel_to_compile,
+        test_the_kernels_equal_upstreams_at_fp64_in_a_batch,
+        test_the_edge_kernels_equal_the_eager_ends,
+        test_a_loss_on_one_document_reaches_no_other,
+    ):
+        record_check(checks, f"{check.__name__.removeprefix('test_')}[lightning]", functools.partial(check, device))
+    record_check(
+        checks,
+        "the_final_state_keeps_its_gradient[lightning]",
+        lambda: test_the_final_state_keeps_its_gradient(device, stock_scan),
+    )
+    for use_reentrant in (True, False):
+        record_check(
+            checks,
+            f"every_gc_mode_equals_no_gc[lightning-reentrant={use_reentrant}]",
+            functools.partial(test_every_gc_mode_equals_no_gc, device, use_reentrant, None),
+        )
+    for name, lengths in (("whole_row", None), ("even", _DOCUMENTS["even"])):
+        record_check(
+            checks,
+            f"the_scoped_recompute_changes_no_gradient[lightning-{name}]",
+            functools.partial(test_the_scoped_recompute_changes_no_gradient, device, lengths),
+        )
     return {"checks": checks, "metrics": metrics}
 
 

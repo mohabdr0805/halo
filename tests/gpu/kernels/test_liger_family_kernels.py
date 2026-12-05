@@ -450,6 +450,52 @@ def _check_loss_budget(device) -> None:
     assert ours[2] < ligers[2]
 
 
+def _check_trained_positions(device) -> None:
+    """With the prompts' labels ignored, the fused loss projects the trained positions only: against fp32 it loses
+    nothing to Liger over every position, and an ignored position keeps a gradient of exactly zero."""
+    vocab, hidden_size, tokens = 32768, 256, 8192
+    generator = torch.Generator(device=device).manual_seed(SEED)
+    states = torch.randn(1, tokens, hidden_size, generator=generator, device=device, dtype=torch.bfloat16)
+    weight = torch.randn(vocab, hidden_size, generator=generator, device=device, dtype=torch.bfloat16) * 0.02
+    labels = torch.randint(0, vocab, (1, tokens), generator=generator, device=device)
+    prompt = torch.arange(tokens, device=device) % 512 < 120  # about the share of UltraChat's prompts
+    labels[0, prompt] = cross_entropy.LABEL_IGNORE_INDEX
+    budget = cross_entropy._loss_chunk_budget(tokens)
+
+    def halos(leaf, head):
+        model = types.SimpleNamespace(lm_head=types.SimpleNamespace(weight=head))
+        transform = types.SimpleNamespace(scale_hidden=lambda value: value, logit_scale=None)
+        return cross_entropy._fused_causal_lm_loss(model, transform, leaf, labels, None, {})[0]
+
+    def ligers(leaf, head):
+        result = cross_entropy.LigerForCausalLMLoss(
+            hidden_states=leaf, lm_head_weight=head, labels=labels, hidden_size=hidden_size, chunk_mem_const=budget
+        )
+        return cross_entropy.unpack_cross_entropy_result(result)[0]
+
+    def loss_and_grads(fused) -> list[torch.Tensor]:
+        leaf, head = states.clone().requires_grad_(True), torch.nn.Parameter(weight.clone())
+        loss = fused(leaf, head)
+        loss.backward()
+        return [loss.detach().float(), leaf.grad.float(), head.grad.float()]
+
+    reference = states.float().requires_grad_(True)
+    head = weight.float().requires_grad_(True)
+    loss = torch.nn.functional.cross_entropy(
+        (reference @ head.T)[0, :-1], labels[0, 1:], ignore_index=cross_entropy.LABEL_IGNORE_INDEX
+    )
+    loss.backward()
+    expected = [loss.detach(), reference.grad, head.grad]
+    trained, every = loss_and_grads(halos), loss_and_grads(ligers)
+    ours = [fro_rel_err(value, exact) for value, exact in zip(trained, expected, strict=True)]
+    all_positions = [fro_rel_err(value, exact) for value, exact in zip(every, expected, strict=True)]
+    log(f"  error to fp32 (loss, hidden, head): trained positions {ours}, every position {all_positions}")
+    assert ours[0] <= all_positions[0] + 1e-5
+    assert ours[1] <= 1.02 * all_positions[1] and ours[2] <= 1.02 * all_positions[2]
+    ignored = torch.nn.functional.pad(prompt[1:], (0, 1), value=True)  # position n holds the label of n + 1
+    assert torch.count_nonzero(trained[1][0, ignored]) == 0
+
+
 @gpu_test_main(min_world_size=1, prefix="test_liger_family_kernels")
 def run(ctx) -> dict:
     checks: dict[str, bool] = {}
@@ -470,6 +516,7 @@ def run(ctx) -> dict:
 
     log("\n--- fused loss budget ---")
     record_check(checks, "fused_loss_budget", lambda: _check_loss_budget(ctx.device))
+    record_check(checks, "fused_loss_trained_positions", lambda: _check_trained_positions(ctx.device))
 
     log("\n--- RMSNorm ---")
     for spec in NATIVE_SPECS:
