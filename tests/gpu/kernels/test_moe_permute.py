@@ -133,6 +133,45 @@ def test_an_unread_expert_output_keeps_the_router_logit_gradient():
         assert ours < 2 * reference, (ours, reference)
 
 
+def test_an_unread_expert_output_keeps_the_gradient_through_the_router():
+    """The routing of Nemotron-H (sigmoid, top-6 of 8 by a biased score, renormalized and scaled by 2.5, cast to the
+    experts' dtype) in front of the unread expert output: its logit gradient is as close to fp64 as the read path's."""
+    generator = torch.Generator(device="cuda").manual_seed(0)
+    experts, top_k, n_tokens, width, hidden, scale = 8, 6, 512, 256, 512, 2.5
+    draw = {"generator": generator, "device": "cuda"}
+    logits = torch.randn(n_tokens, experts, **draw) * 2
+    bias = torch.randn(experts, **draw) * 0.1
+    idx = torch.topk(logits.sigmoid() + bias, top_k, dim=-1, sorted=False)[1]
+    order = idx.flatten().argsort(stable=True)
+    token_idx = (torch.arange(n_tokens, device="cuda").repeat_interleave(top_k))[order]
+    inv_map = build_inv_map(token_idx, n_tokens, top_k)
+    offs = torch.bincount(idx.flatten(), minlength=experts).cumsum(0).to(torch.int32)
+    h = torch.randn(n_tokens * top_k, width, **draw, dtype=torch.bfloat16).relu().square()
+    bank = torch.randn(experts, width, hidden, **draw, dtype=torch.bfloat16) / width**0.5
+    grad = torch.randn(n_tokens, hidden, **draw, dtype=torch.bfloat16) * 1e-3
+
+    def run(unread, dtype=torch.float32):
+        h_, bank_ = (t.to(torch.float64 if dtype == torch.float64 else torch.bfloat16) for t in (h, bank))
+        z = logits.to(dtype, copy=True).requires_grad_(True)
+        w = z.sigmoid().gather(1, idx)
+        weights = (w / (w.sum(-1, keepdim=True) + 1e-20) * scale).flatten()[order].to(h_.dtype)
+        if unread:
+            out = MoEUnreadExpertOutput.apply(h_, bank_, offs, weights, token_idx, n_tokens)
+        elif dtype == torch.float64:
+            ends = offs.tolist()
+            rows = torch.cat([h_[a:b] @ bank_[e] for e, (a, b) in enumerate(zip([0, *ends[:-1]], ends, strict=True))])
+            out = rows.new_zeros(n_tokens, hidden).index_add(0, token_idx, rows * weights.unsqueeze(-1))
+        else:
+            out = MoEWeightedUnpermute.apply(grouped_mm(h_, bank_, offs=offs), weights, token_idx, inv_map)
+        (dz,) = torch.autograd.grad(out, z, grad.to(out.dtype))
+        return dz
+
+    exact, read, unread = run(False, torch.float64), run(False), run(True)
+    ours, reference = fro_rel_err(unread, exact), fro_rel_err(read, exact)
+    log(f"logit gradient through the router against fp64: {reference:.2e} read, {ours:.2e} unread")
+    assert ours < 2 * reference, (ours, reference)
+
+
 def test_weighted_unpermute_takes_strided_inputs():
     """The backward kernel indexes saved tensors with unit strides, so it needs contiguous copies, and reads the
     incoming gradient at its own row stride."""
@@ -270,6 +309,11 @@ def run(ctx) -> dict:
         checks,
         "an_unread_expert_output_keeps_the_router_logit_gradient",
         test_an_unread_expert_output_keeps_the_router_logit_gradient,
+    )
+    record_check(
+        checks,
+        "an_unread_expert_output_keeps_the_gradient_through_the_router",
+        test_an_unread_expert_output_keeps_the_gradient_through_the_router,
     )
     record_check(checks, "weighted_unpermute_takes_strided_inputs", test_weighted_unpermute_takes_strided_inputs)
     for dtype, _ in DTYPE_TOLS:

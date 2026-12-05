@@ -44,7 +44,7 @@ The scan is the Mamba-2 SSD algorithm (https://arxiv.org/abs/2405.21060), that T
 - the score tile C B^T of each chunk is still written to memory, once per group of heads, by a cuBLAS product
 - the reference row has no document boundaries, so the single scan doesn't show there
 - the MoE skip only runs for Nemotron-H (in gpt-oss the expert output takes a bias and in Muse Spark a norm), with expert parallelism and a reentrant checkpoint, and not with the low-precision experts or an adapter on `down_proj`
-- it moves the routing weight's gradient a little, its error to fp64 goes from 2.31e-3 to 2.86e-3 on the test, and a weight of exactly zero gets a zero gradient, which leaves its router logit's gradient at zero like on the base
+- it moves the routing weight's gradient a little, its error to fp64 goes from 2.31e-3 to 2.86e-3 on the test, and the router logits' from 2.35e-3 to 3.01e-3 through Lightning's routing (top 6 of a biased sigmoid, renormalized, times 2.5). A weight of exactly zero gets a zero gradient, which leaves its router logit's gradient at zero like on the base
 - the loss change applies to every model with Halo's fused loss, it isn't neutral to the bit (the head gradient's error to fp32 goes from 1.47e-3 to 1.41e-3 at 8,192 tokens) and it takes more transient memory up to 32,768 tokens, 448 MiB more at most on Lightning's head (at 8,192 tokens)
 - I measured the grouped optimizer launch and the MoE changes on H200 only, and the launch writes the same bits as one launch per parameter
 - the `causal_conv1d` kernel doesn't give the same bits from one pass to the next, on the base too, so a whole training run isn't repeatable bit for bit
