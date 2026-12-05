@@ -20,19 +20,19 @@ _DGDA_WARPS, _DGDA_STAGES = 1, 1
 
 
 @triton.jit
-def _decay(acum_ptr, a_off, rl, rs, sa_l):
+def _decay(acum_ptr, a_off, rl, rs, H):
     # exp(A_cum[l] - A_cum[s]) for s <= l, else 0; the difference in fp64.
-    al = tl.load(acum_ptr + a_off + rl * sa_l)
-    a_s = tl.load(acum_ptr + a_off + rs * sa_l)
+    al = tl.load(acum_ptr + a_off + rl * H)
+    a_s = tl.load(acum_ptr + a_off + rs * H)
     seg = (al[:, None] - a_s[None, :]).to(tl.float32)
     return tl.exp(tl.where(rl[:, None] >= rs[None, :], seg, float("-inf")))
 
 
 @triton.jit
 def _apply_kernel(
-    v_ptr, acum_ptr, g_ptr, out_ptr, hpg,
-    sx_bc, sx_l, sx_h, sa_bc, sa_l, sg_bc, sg_g,
-    L: tl.constexpr, P: tl.constexpr, BL: tl.constexpr, PREC: tl.constexpr, TRANSPOSE: tl.constexpr,
+    v_ptr, acum_ptr, g_ptr, out_ptr,
+    L: tl.constexpr, H: tl.constexpr, G: tl.constexpr, P: tl.constexpr, BL: tl.constexpr, PREC: tl.constexpr,
+    TRANSPOSE: tl.constexpr,
 ):  # fmt: skip
     # out[l] = sum_{s <= l} M[l, s] v[s], y from x; TRANSPOSE: out[s] = sum_{l >= s} M[l, s] v[l], dx from dy.
     bc = tl.program_id(0).to(tl.int64)
@@ -40,9 +40,9 @@ def _apply_kernel(
     ob = tl.program_id(2)
     ro = ob * BL + tl.arange(0, BL)
     rp = tl.arange(0, P)
-    x_off = bc * sx_bc + h * sx_h
-    a_off = bc * sa_bc + h
-    g_off = bc * sg_bc + (h // hpg) * sg_g
+    x_off = bc * L * H * P + h * P
+    a_off = bc * L * H + h
+    g_off = (bc * G + h // (H // G)) * L * L
     acc = tl.zeros((BL, P), dtype=tl.float32)
     first, last = 0, ob + 1  # blocks of s past l are all zero
     if TRANSPOSE:
@@ -52,19 +52,18 @@ def _apply_kernel(
         rl, rs = ro, rv
         if TRANSPOSE:
             rl, rs = rv, ro
-        m = tl.load(g_ptr + g_off + rl[:, None] * L + rs[None, :]) * _decay(acum_ptr, a_off, rl, rs, sa_l)
+        m = tl.load(g_ptr + g_off + rl[:, None] * L + rs[None, :]) * _decay(acum_ptr, a_off, rl, rs, H)
         if TRANSPOSE:
             m = tl.trans(m)
-        v = tl.load(v_ptr + x_off + rv[:, None] * sx_l + rp[None, :])
+        v = tl.load(v_ptr + x_off + rv[:, None] * (H * P) + rp[None, :])
         acc += tl.dot(m, v, input_precision=PREC)
-    tl.store(out_ptr + x_off + ro[:, None] * sx_l + rp[None, :], acc)
+    tl.store(out_ptr + x_off + ro[:, None] * (H * P) + rp[None, :], acc)
 
 
 @triton.jit
 def _dgda_kernel(
     dy_ptr, x_ptr, acum_ptr, g_ptr, dg_ptr, part_ptr,
-    sx_bc, sx_l, sx_h, sa_bc, sa_l, sg_bc, sg_g,
-    L: tl.constexpr, P: tl.constexpr, BL: tl.constexpr, HPG: tl.constexpr, PREC: tl.constexpr,
+    L: tl.constexpr, H: tl.constexpr, G: tl.constexpr, P: tl.constexpr, BL: tl.constexpr, PREC: tl.constexpr,
 ):  # fmt: skip
     # dG and the decay's gradient from one product per head: D = decay * <dy[l], x[s]>, dG = sum over the group's heads
     # of D, Q = D * G. d/da[k] = sum over l >= k > s of Q[l, s]: this program's rows l give part[lb, k], summed by the
@@ -74,8 +73,9 @@ def _dgda_kernel(
     lb = tl.program_id(2)
     rl = lb * BL + tl.arange(0, BL)
     rp = tl.arange(0, P)
+    HPG: tl.constexpr = H // G
     rq = tl.arange(0, HPG)
-    g_off = bc * sg_bc + g * sg_g
+    g_off = (bc * G + g) * L * L
     carry = tl.zeros((HPG, BL), dtype=tl.float32)  # row q: head q's carry
     for sb in range(0, lb + 1):
         rs = sb * BL + tl.arange(0, BL)
@@ -83,33 +83,27 @@ def _dgda_kernel(
         acc = tl.zeros((BL, BL), dtype=tl.float32)
         for q in range(0, HPG):
             h = g * HPG + q
-            x_off = bc * sx_bc + h * sx_h
-            dy = tl.load(dy_ptr + x_off + rl[:, None] * sx_l + rp[None, :])
-            xt = tl.load(x_ptr + x_off + rp[:, None] + rs[None, :] * sx_l)
-            d = tl.dot(dy, xt, input_precision=PREC) * _decay(acum_ptr, bc * sa_bc + h, rl, rs, sa_l)
+            x_off = bc * L * H * P + h * P
+            dy = tl.load(dy_ptr + x_off + rl[:, None] * (H * P) + rp[None, :])
+            xt = tl.load(x_ptr + x_off + rp[:, None] + rs[None, :] * (H * P))
+            d = tl.dot(dy, xt, input_precision=PREC) * _decay(acum_ptr, bc * L * H + h, rl, rs, H)
             acc += d
             qq = d * gt
             mine = rq[:, None] == q
             c = tl.sum(tl.where(mine, carry, 0.0), axis=0)
             r = c[:, None] + tl.cumsum(qq, axis=1)  # sum over s' <= s of Q[l, s'], what k = s + 1 reads
             part = tl.sum(tl.where(rl[:, None] > rs[None, :], r, 0.0), axis=0)
-            tl.store(part_ptr + (bc * (L // BL) + lb) * L * sa_l + (rs + 1) * sa_l + h, part, mask=rs + 1 < L)
+            tl.store(part_ptr + (bc * (L // BL) + lb) * L * H + (rs + 1) * H + h, part, mask=rs + 1 < L)
             carry += tl.where(mine, tl.sum(qq, axis=1)[None, :], 0.0)
         tl.store(dg_ptr + g_off + rl[:, None] * L + rs[None, :], acc)
-
-
-def _bc(t: torch.Tensor) -> int:
-    # The step of the flattened batch and chunk index in a contiguous t: the stride of a dim of size 1 can be anything.
-    return t[0, 0].numel()
 
 
 def _apply(v: torch.Tensor, acum: torch.Tensor, G: torch.Tensor, transpose: bool) -> torch.Tensor:
     batch, chunks, length, heads, head_dim = v.shape
     out = torch.empty_like(v)
     _apply_kernel[(batch * chunks, heads, length // _BL)](
-        v, acum, G, out, heads // G.shape[2],
-        _bc(v), v.stride(2), v.stride(3), _bc(acum), acum.stride(2), _bc(G), G.stride(2),
-        L=length, P=head_dim, BL=_BL, PREC=_PREC, TRANSPOSE=transpose, num_warps=_WARPS, num_stages=_STAGES,
+        v, acum, G, out, L=length, H=heads, G=G.shape[2], P=head_dim, BL=_BL, PREC=_PREC, TRANSPOSE=transpose,
+        num_warps=_WARPS, num_stages=_STAGES,
     )  # fmt: skip
     return out
 
@@ -122,7 +116,7 @@ class _SSDIntra(torch.autograd.Function):
         hpg = heads // groups
         if length % _BL or heads % groups or hpg & (hpg - 1) or G.shape != (batch, chunks, groups, length, length):
             raise ValueError(f"x {tuple(x.shape)} a {tuple(a.shape)} G {tuple(G.shape)}")
-        x, G = x.contiguous(), G.contiguous()
+        x, acum, G = x.contiguous(), acum.contiguous(), G.contiguous()  # the kernels index by shape
         ctx.save_for_backward(x, acum, G)
         return _apply(x, acum, G, transpose=False)
 
@@ -131,14 +125,13 @@ class _SSDIntra(torch.autograd.Function):
     def backward(ctx, dy: torch.Tensor):
         x, acum, G = ctx.saved_tensors
         batch, chunks, length, heads = acum.shape
-        hpg = heads // G.shape[2]
         dy = dy.contiguous()
         dx, dG = _apply(dy, acum, G, transpose=True), torch.zeros_like(G)
         part = torch.zeros(batch * chunks, length // _BL, length, heads, device=x.device, dtype=torch.float32)
         _dgda_kernel[(batch * chunks, G.shape[2], length // _BL)](
             dy, x, acum, G, dG, part,
-            _bc(x), x.stride(2), x.stride(3), _bc(acum), acum.stride(2), _bc(G), G.stride(2),
-            L=length, P=x.shape[-1], BL=_BL, HPG=hpg, PREC=_PREC, num_warps=_DGDA_WARPS, num_stages=_DGDA_STAGES,
+            L=length, H=heads, G=G.shape[2], P=x.shape[-1], BL=_BL, PREC=_PREC,
+            num_warps=_DGDA_WARPS, num_stages=_DGDA_STAGES,
         )  # fmt: skip
         return dx, part.sum(1).view(acum.shape), None, dG
 

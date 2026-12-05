@@ -6,7 +6,6 @@ forward, are set at import."""
 import functools
 import logging
 from types import ModuleType
-from typing import NamedTuple
 
 import peft.tuners.tuners_utils as peft_tuners_utils
 import torch
@@ -17,7 +16,7 @@ import transformers.models.radio.modeling_radio as radio_modeling
 from torch import nn
 
 from halo.kernels.gated_group_norm import gated_group_rms_norm
-from halo.kernels.ssd_edges import DTYPES as _EDGE_DTYPES
+from halo.kernels.ssd_edges import DTYPES as _KERNEL_DTYPES  # the scan ends' and the gated norm's
 from halo.kernels.ssd_edges import scan_in
 from halo.kernels.ssd_inter import ssd_inter
 from halo.kernels.ssd_intra import cumulative_decay, ssd_intra
@@ -33,18 +32,12 @@ from halo.runtime.ranks import is_global_main_process
 logger = logging.getLogger(__name__)
 
 
-class _RowLayout(NamedTuple):
-    """Every document in row-major order: each row's lengths."""
-
-    lengths_per_row: tuple[tuple[int, ...], ...]
-
-
-def _resolve_row_layout(seq_idx: torch.Tensor) -> _RowLayout:
+def _resolve_row_layout(seq_idx: torch.Tensor) -> tuple[int, ...]:
+    """Every document's length, in row-major order."""
     batch, length = seq_idx.shape
-    per_row: list[list[int]] = [[] for _ in range(batch)]
-    for document in row_documents(seq_idx, None, batch, length, seq_idx.device):
-        per_row[document.row].append(document.stop - document.start)
-    return _RowLayout(tuple(tuple(lengths) for lengths in per_row))
+    return tuple(
+        document.stop - document.start for document in row_documents(seq_idx, None, batch, length, seq_idx.device)
+    )
 
 
 @functools.lru_cache(maxsize=8)
@@ -97,7 +90,7 @@ def _edge_kernels_fit(hidden_states, D, chunk_size, state_size, groups, plain: b
     """The kernels of the scan's two ends (:mod:`halo.kernels.ssd_edges`), where the scan's own all run: whole chunks,
     a ``D`` per head, no state to take or to give a gradient."""
     batch, length, heads, head_dim = hidden_states.shape
-    if not plain or length % chunk_size or D.shape != (heads,) or hidden_states.dtype not in _EDGE_DTYPES:
+    if not plain or length % chunk_size or D.shape != (heads,) or hidden_states.dtype not in _KERNEL_DTYPES:
         return False
     if batch * length < _EDGE_MIN_TOKENS:
         return False
@@ -218,9 +211,10 @@ def _grouped_chunk_scan(
     return (output[:, :length] if pad_size > 0 else output), final_state
 
 
-def _scan_documents(layout: _RowLayout, hidden_states, dt, A, B, C, chunk_size, **scan_arguments) -> torch.Tensor:
+def _scan_documents(
+    lengths: tuple[int, ...], hidden_states, dt, A, B, C, chunk_size, **scan_arguments
+) -> torch.Tensor:
     """Every document of the batch in one scan, each from a chunk boundary and a zero state."""
-    lengths = tuple(length for row in layout.lengths_per_row for length in row)
     gather, scatter, owner = _chunk_aligned(lengths, chunk_size, hidden_states.device)
 
     # index_select over advanced indexing: its backward is an index_add, not a sort of the indices.
@@ -260,14 +254,14 @@ def _document_chunk_scan(
         "dt_limit": dt_limit,
     }
     with torch.autocast(hidden_states.device.type, enabled=False):
-        layout = None if seq_idx is None else _row_layout(seq_idx)
-        if layout is not None and sum(map(len, layout.lengths_per_row)) > hidden_states.shape[0]:
+        lengths = None if seq_idx is None else _row_layout(seq_idx)
+        if lengths is not None and len(lengths) > hidden_states.shape[0]:
             if initial_states is not None or return_final_states:
                 raise ValueError(
                     "A row holding several documents has no one state to carry through a cache; seq_idx marks "
                     "training rows, which take none."
                 )
-            return _scan_documents(layout, hidden_states, dt, A, B, C, initial_states=None, **scan_arguments)
+            return _scan_documents(lengths, hidden_states, dt, A, B, C, initial_states=None, **scan_arguments)
         output, final_state = _grouped_chunk_scan(
             hidden_states,
             dt,
@@ -318,14 +312,13 @@ def _patch_gated_norm() -> None:
     ungated, in fp64 or with a gate of another shape, upstream's."""
     norm_cls = nemotron_modeling.NemotronHRMSNormGated
     original_forward = norm_cls.forward
-    kernel_dtypes = (torch.float32, torch.bfloat16, torch.float16)
 
     @functools.wraps(original_forward)
     def forward(self, hidden_states, gate=None):
         if (
             gate is None
             or not hidden_states.is_cuda
-            or hidden_states.dtype not in kernel_dtypes
+            or hidden_states.dtype not in _KERNEL_DTYPES
             or gate.shape != hidden_states.shape
         ):
             return original_forward(self, hidden_states, gate)
@@ -333,7 +326,7 @@ def _patch_gated_norm() -> None:
         # to right after, so from an fp32 scan output the kernel stores it there, the one rounding that cast makes. Any
         # other caller gets upstream's dtype.
         owned = getattr(self, "output_cast_by_mixer", False)
-        stored = owned and hidden_states.dtype == torch.float32 and gate.dtype in kernel_dtypes
+        stored = owned and hidden_states.dtype == torch.float32 and gate.dtype in _KERNEL_DTYPES
         out_dtype = gate.dtype if stored and not torch.is_autocast_enabled("cuda") else None
         weight, eps = self.weight, self.variance_epsilon
         return gated_group_rms_norm(hidden_states, gate, weight, self.group_size, eps, out_dtype)
@@ -415,12 +408,12 @@ def _warm_mixer_kernels(
         if inter:
             owner = torch.arange(2, device=device)
             outputs += [ssd_inter(x, a, acum, B, C, outputs[0], chunk_owner)[0] for chunk_owner in (None, owner)]
-    if inter and gate_dtype in _EDGE_DTYPES:  # the scan's two ends, on the conv's dtype
+    if inter and gate_dtype in _KERNEL_DTYPES:  # the scan's two ends, on the conv's dtype
         hidden, dt = leaf(1, 2 * chunk, heads, head_dim, dtype=gate_dtype), leaf(1, 2 * chunk, heads)
         scan_input, residual = scan_in(hidden, dt, leaf(heads))
         skip = (residual, hidden, leaf(heads))
         outputs.append(ssd_inter(scan_input.view(x.shape), a, acum, B, C, outputs[0], None, skip)[0])
-    if gate_dtype in (torch.float32, torch.bfloat16, torch.float16):
+    if gate_dtype in _KERNEL_DTYPES:
         features = heads * head_dim
         scan_output, gate = leaf(2 * chunk, features), leaf(2 * chunk, features, dtype=gate_dtype)
         for out_dtype in (None, gate_dtype):  # under autocast, and without

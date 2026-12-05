@@ -15,8 +15,8 @@ from halo.kernels.ssd_edges import dense_rows
 
 # Rows per block, warps, the dot's precision, and the state elements per program of the passing kernels.
 _BL, _WARPS, _PREC, _BLK = 32, 4, "ieee", 1024
-# Stages of the three kernels that sum a chunk's rows into a state or a group's heads into dB: the best of a sweep on
-# H200 at 8k tokens (1, 2, 4, 8 warps x 1 to 4 stages), every output bit for bit the same.
+# Stages of the kernels that sum a chunk's rows into a state (or its gradient) or a group's heads into dB: the best of
+# a sweep on H200 at 8k tokens (1, 2, 4, 8 warps x 1 to 4 stages), every output bit for bit the same.
 _STAGES = 2
 # The read-out and dx kernels, which reload a state per block of rows: rows per block (and the slice of n each dot
 # sums), warps, stages; the best of a sweep on H100 at 8k tokens (16 to 128 rows, 1 to 8 warps, 1 to 3 stages).
@@ -24,26 +24,31 @@ _OUT_BL, _OUT_WARPS, _OUT_STAGES = 64, 2, 2
 
 
 @triton.jit
-def _state_fwd(
-    x_ptr, acum_ptr, b_ptr, s_ptr,
+def _head_sum(
+    v_ptr, acum_ptr, k_ptr, out_ptr,
     L: tl.constexpr, H: tl.constexpr, G: tl.constexpr, P: tl.constexpr, N: tl.constexpr, BL: tl.constexpr,
-    PREC: tl.constexpr,
+    PREC: tl.constexpr, FROM_LAST: tl.constexpr,
 ):  # fmt: skip
-    # S[p, n] = sum_l exp(a_last - a[l]) x[l, p] B[l, n], per chunk and head
+    # out[p, n] = sum_l w[l] v[l, p] K[l, n], per chunk and head: the chunk's state S from x and B with
+    # w = exp(a_last - a[l]) (FROM_LAST), or the read-out's d/dhin from dy and C with w = exp(a[l])
     bc = tl.program_id(0).to(tl.int64)
     h = tl.program_id(1)
     g = h // (H // G)
     rp = tl.arange(0, P)
     rn = tl.arange(0, N)
-    last = tl.load(acum_ptr + (bc * L + L - 1) * H + h)
+    if FROM_LAST:
+        last = tl.load(acum_ptr + (bc * L + L - 1) * H + h)
     acc = tl.zeros((P, N), dtype=tl.float32)
     for lb in range(0, L, BL):
         rl = lb + tl.arange(0, BL)
-        e = tl.exp((last - tl.load(acum_ptr + (bc * L + rl) * H + h)).to(tl.float32))
-        xt = tl.load(x_ptr + ((bc * L + rl[None, :]) * H + h) * P + rp[:, None])
-        bt = tl.load(b_ptr + ((bc * L + rl[:, None]) * G + g) * N + rn[None, :])
-        acc += tl.dot(xt * e[None, :], bt, input_precision=PREC)
-    tl.store(s_ptr + (bc * H + h) * (P * N) + rp[:, None] * N + rn[None, :], acc)
+        a = tl.load(acum_ptr + (bc * L + rl) * H + h)
+        if FROM_LAST:
+            a = last - a
+        e = tl.exp(a.to(tl.float32))
+        vt = tl.load(v_ptr + ((bc * L + rl[None, :]) * H + h) * P + rp[:, None])
+        kt = tl.load(k_ptr + ((bc * L + rl[:, None]) * G + g) * N + rn[None, :])
+        acc += tl.dot(vt * e[None, :], kt, input_precision=PREC)
+    tl.store(out_ptr + (bc * H + h) * (P * N) + rp[:, None] * N + rn[None, :], acc)
 
 
 # The chunk count takes no specialization, so a step of another length compiles no new variant.
@@ -95,52 +100,37 @@ def _out_fwd(
     tl.store(y_ptr + offs, y)
 
 
-@triton.jit
-def _out_bwd_dh(
-    dy_ptr, c_ptr, acum_ptr, dh_ptr,
-    L: tl.constexpr, H: tl.constexpr, G: tl.constexpr, P: tl.constexpr, N: tl.constexpr, BL: tl.constexpr,
-    PREC: tl.constexpr,
-):  # fmt: skip
-    # dhin[p, n] = sum_l exp(a[l]) dy[l, p] C[l, n]
-    bc = tl.program_id(0).to(tl.int64)
-    h = tl.program_id(1)
-    g = h // (H // G)
-    rp = tl.arange(0, P)
-    rn = tl.arange(0, N)
-    acc = tl.zeros((P, N), dtype=tl.float32)
-    for lb in range(0, L, BL):
-        rl = lb + tl.arange(0, BL)
-        e = tl.exp(tl.load(acum_ptr + (bc * L + rl) * H + h).to(tl.float32))
-        dyt = tl.load(dy_ptr + ((bc * L + rl[None, :]) * H + h) * P + rp[:, None])
-        ct = tl.load(c_ptr + ((bc * L + rl[:, None]) * G + g) * N + rn[None, :])
-        acc += tl.dot(dyt * e[None, :], ct, input_precision=PREC)
-    tl.store(dh_ptr + (bc * H + h) * (P * N) + rp[:, None] * N + rn[None, :], acc)
-
-
 @triton.jit(do_not_specialize=["chunks"])
-def _out_bwd_dc(
-    dy_ptr, c_ptr, acum_ptr, hin_ptr, dc_ptr, dacum_ptr, chunks,
+def _group_sum(
+    v_ptr, acum_ptr, s_ptr, out_ptr, c_ptr, dacum_ptr, chunks,
     L: tl.constexpr, H: tl.constexpr, G: tl.constexpr, P: tl.constexpr, N: tl.constexpr, BL: tl.constexpr,
-    PREC: tl.constexpr,
+    PREC: tl.constexpr, READ_OUT: tl.constexpr,
 ):  # fmt: skip
-    # dC[l, n] = sum over the group's heads of exp(a[l]) dy[l] hin; each head's d/da[l] = <dy[l], y[l]>
+    # out[l, n] = sum over the group's heads of w[l] v[l] S: dB from x and dS with w = exp(a_last - a[l]), or with
+    # READ_OUT dC from dy and hin with w = exp(a[l]), each head's d/da[l] = <dy[l], y[l]> = <C[l], t[l]> beside
     bc = tl.program_id(0).to(tl.int64)
     g = tl.program_id(1)
     rl = tl.program_id(2) * BL + tl.arange(0, BL)
     rp = tl.arange(0, P)
     rn = tl.arange(0, N)
-    ct = tl.load(c_ptr + ((bc * L + rl[:, None]) * G + g) * N + rn[None, :])
-    hbase = ((bc // chunks) * (chunks + 1) + bc % chunks) * H
-    dc = tl.zeros((BL, N), dtype=tl.float32)
+    srow = bc
+    if READ_OUT:
+        ct = tl.load(c_ptr + ((bc * L + rl[:, None]) * G + g) * N + rn[None, :])
+        srow = bc + bc // chunks  # hin holds chunks + 1 states per row
+    acc = tl.zeros((BL, N), dtype=tl.float32)
     for q in range(0, H // G):
         h = g * (H // G) + q
-        e = tl.exp(tl.load(acum_ptr + (bc * L + rl) * H + h).to(tl.float32))
-        hin = tl.load(hin_ptr + (hbase + h) * (P * N) + rp[:, None] * N + rn[None, :])  # [P, N]
-        dy = tl.load(dy_ptr + ((bc * L + rl[:, None]) * H + h) * P + rp[None, :]) * e[:, None]
-        t = tl.dot(dy, hin, input_precision=PREC)
-        dc += t
-        tl.store(dacum_ptr + (bc * L + rl) * H + h, tl.sum(ct * t, axis=1))  # <dy[l], y[l]> = <C[l], t[l]>
-    tl.store(dc_ptr + ((bc * L + rl[:, None]) * G + g) * N + rn[None, :], dc)
+        a = tl.load(acum_ptr + (bc * L + rl) * H + h)
+        if not READ_OUT:
+            a = tl.load(acum_ptr + (bc * L + L - 1) * H + h) - a
+        e = tl.exp(a.to(tl.float32))
+        st = tl.load(s_ptr + (srow * H + h) * (P * N) + rp[:, None] * N + rn[None, :])  # [P, N]
+        v = tl.load(v_ptr + ((bc * L + rl[:, None]) * H + h) * P + rp[None, :]) * e[:, None]
+        t = tl.dot(v, st, input_precision=PREC)
+        acc += t
+        if READ_OUT:
+            tl.store(dacum_ptr + (bc * L + rl) * H + h, tl.sum(ct * t, axis=1))
+    tl.store(out_ptr + ((bc * L + rl[:, None]) * G + g) * N + rn[None, :], acc)
 
 
 @triton.jit(do_not_specialize=["chunks"])
@@ -193,29 +183,6 @@ def _state_bwd_dx(
     tl.store(w_ptr + (bc * L + rl) * H + h, tl.sum(xt * dxt, axis=0))
 
 
-@triton.jit
-def _state_bwd_db(
-    x_ptr, acum_ptr, ds_ptr, db_ptr,
-    L: tl.constexpr, H: tl.constexpr, G: tl.constexpr, P: tl.constexpr, N: tl.constexpr, BL: tl.constexpr,
-    PREC: tl.constexpr,
-):  # fmt: skip
-    # dB[l, n] = sum over the group's heads of exp(a_last - a[l]) x[l] dS
-    bc = tl.program_id(0).to(tl.int64)
-    g = tl.program_id(1)
-    rl = tl.program_id(2) * BL + tl.arange(0, BL)
-    rp = tl.arange(0, P)
-    rn = tl.arange(0, N)
-    db = tl.zeros((BL, N), dtype=tl.float32)
-    for q in range(0, H // G):
-        h = g * (H // G) + q
-        last = tl.load(acum_ptr + (bc * L + L - 1) * H + h)
-        e = tl.exp((last - tl.load(acum_ptr + (bc * L + rl) * H + h)).to(tl.float32))
-        x = tl.load(x_ptr + ((bc * L + rl[:, None]) * H + h) * P + rp[None, :]) * e[:, None]
-        ds = tl.load(ds_ptr + (bc * H + h) * (P * N) + rp[:, None] * N + rn[None, :])
-        db += tl.dot(x, ds, input_precision=PREC)
-    tl.store(db_ptr + ((bc * L + rl[:, None]) * G + g) * N + rn[None, :], db)
-
-
 def _dims(x: torch.Tensor, B: torch.Tensor) -> dict:
     *_, length, heads, head_dim = x.shape
     groups, state = B.shape[3:]
@@ -233,7 +200,7 @@ class _SSDInter(torch.autograd.Function):
         x, B, C, y_diag = x.contiguous(), B.contiguous(), C.contiguous(), y_diag.contiguous()
         dims = _dims(x, B)
         s = torch.empty(batch, chunks, heads, head_dim, state, device=x.device, dtype=torch.float32)
-        _state_fwd[(batch * chunks, heads)](x, acum, B, s, **dims, num_warps=_WARPS, num_stages=_STAGES)
+        _head_sum[(batch * chunks, heads)](x, acum, B, s, **dims, FROM_LAST=True, num_warps=_WARPS, num_stages=_STAGES)
         hin = torch.empty(batch, chunks + 1, heads, head_dim, state, device=x.device, dtype=torch.float32)
         owned = owner is not None
         _pass_fwd[(batch, heads, pn // _BLK)](
@@ -265,11 +232,13 @@ class _SSDInter(torch.autograd.Function):
         dy = dy.contiguous()
         f32 = {"device": x.device, "dtype": torch.float32}
         dh = torch.empty(batch, chunks, heads, head_dim, state, **f32)
-        _out_bwd_dh[(batch * chunks, heads)](dy, C, acum, dh, **dims, num_warps=_WARPS, num_stages=_STAGES)
+        _head_sum[(batch * chunks, heads)](
+            dy, acum, C, dh, **dims, FROM_LAST=False, num_warps=_WARPS, num_stages=_STAGES
+        )
         dC = torch.empty_like(C)
         dacum = torch.empty(batch, chunks, length, heads, **f32)
-        _out_bwd_dc[(batch * chunks, groups, length // _BL)](
-            dy, C, acum, hin, dC, dacum, chunks, **dims, num_warps=_WARPS
+        _group_sum[(batch * chunks, groups, length // _BL)](
+            dy, acum, hin, dC, C, dacum, chunks, **dims, READ_OUT=True, num_warps=_WARPS
         )
         ds = torch.empty_like(dh)
         dlast = torch.empty(batch, chunks, heads, pn // _BLK, **f32)
@@ -285,8 +254,8 @@ class _SSDInter(torch.autograd.Function):
             B, x, acum, ds, dx, w, **out, num_warps=_OUT_WARPS, num_stages=_OUT_STAGES
         )
         dB = torch.empty_like(B)
-        _state_bwd_db[(batch * chunks, groups, length // _BL)](
-            x, acum, ds, dB, **dims, num_warps=_WARPS, num_stages=_STAGES
+        _group_sum[(batch * chunks, groups, length // _BL)](
+            x, acum, ds, dB, x, x, chunks, **dims, READ_OUT=False, num_warps=_WARPS, num_stages=_STAGES
         )
         # d/dA_cum[l] is the read-out's r[l] minus the state's w[l]; the chunk's last row also takes the sum of w and the
         # passing's. So d/da[k] = sum_{l >= k} r[l] + sum_{l < k} w[l] + the passing's: the two sums of w that the
