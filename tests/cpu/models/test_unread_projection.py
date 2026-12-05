@@ -2,9 +2,11 @@
 stays the bit it was. Any other pass runs them whole."""
 
 import functools
+import threading
 
 import pytest
 import torch
+import torch.nn.functional as F
 from torch import nn
 from torch.utils.checkpoint import checkpoint
 from transformers import NemotronHConfig
@@ -93,6 +95,28 @@ def test_an_outer_checkpoint_skips_nothing(skips):
     output = run(lambda states: second(first(states), position_ids=position_ids), hidden)
     output.pow(2).sum().backward()
     assert not skips
+
+
+def test_another_thread_gets_the_value(skips):
+    """The projection is replaced on the module for the recompute; a call from another thread computes its value."""
+    same = []
+
+    def call_from_a_thread(mixer, args):
+        x = torch.ones(1, 3, mixer.out_proj.in_features)
+        thread = threading.Thread(
+            target=lambda: same.append(torch.equal(mixer.out_proj(x), F.linear(x, mixer.out_proj.weight)))
+        )
+        thread.start()
+        thread.join()
+
+    _grads(
+        "mamba",
+        torch.float32,
+        scoped=True,
+        prepare=lambda block: block.mixer.register_forward_pre_hook(call_from_a_thread),
+    )
+    assert len(skips) == SKIPPED["mamba"]
+    assert same == [True, True]  # the first pass and the recompute
 
 
 def test_a_short_row_runs_whole(skips, monkeypatch):

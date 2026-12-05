@@ -13,7 +13,7 @@ from torch import nn
 from torch.autograd.function import once_differentiable
 from torch.nn.modules import module as torch_module
 
-from halo.models.gradient_checkpointing import active_recompute_scope
+from halo.models.gradient_checkpointing import RecomputeScope, active_recompute_scope
 
 # Below this many tokens a recompute gains nothing: the work saved is shorter than the Python around the skip.
 MIN_TOKENS = 4096
@@ -43,8 +43,10 @@ class _UnreadLinear(torch.autograd.Function):
         return dx, dw
 
 
-def _unread_linear(linear: nn.Linear, x: torch.Tensor) -> torch.Tensor:
+def _unread_linear(linear: nn.Linear, scope: RecomputeScope, x: torch.Tensor) -> torch.Tensor:
     weight = linear.weight
+    if active_recompute_scope() is not scope:  # another thread or another pass calls it: a plain forward
+        return F.linear(x, weight)
     autocast = torch.is_autocast_enabled(x.device.type) and torch.get_autocast_dtype(x.device.type)
     # A projection autocast would cast, or a tensor subclass (DTensor), runs whole.
     casts = x.dtype != weight.dtype or (autocast and x.dtype != autocast)
@@ -71,7 +73,7 @@ def unread_projections(layer: nn.Module, projections: Iterable[tuple[nn.Module |
     if scope is not None and scope.is_reentrant_recompute and layer.gradient_checkpointing and layer.training:
         skipped = [path[-1] for path in projections if _skippable(path)]
     for linear in skipped:
-        linear.forward = functools.partial(_unread_linear, linear)
+        linear.forward = functools.partial(_unread_linear, linear, scope)
     try:
         yield
     finally:
