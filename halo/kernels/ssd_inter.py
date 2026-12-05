@@ -201,7 +201,7 @@ def _project(state, K):
 
 class _SSDInter(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, x, a, acum, B, C, y_diag, owner, residual, hidden, D, replay, gram):
+    def forward(ctx, x, a, acum, B, C, y_diag, owner, residual, hidden, D, gram):
         batch, chunks, length, heads, head_dim = x.shape
         joint = gram is not None
         dims = _dims(x, B, joint)
@@ -213,11 +213,6 @@ class _SSDInter(torch.autograd.Function):
         if not joint:
             y_diag = y_diag.contiguous()
         ctx.residual_shape = None if residual is None else residual.shape
-        if replay:
-            y, hin, final = replay["y"], replay["hin"], replay["final"]
-            ctx.save_for_backward(x, acum, B, C, hin, owner, gram)
-            ctx.mark_non_differentiable(final)
-            return y, final
         s = torch.empty(batch, chunks, heads, head_dim, state, device=x.device, dtype=torch.float32)
         _head_sum[(batch * chunks, heads)](
             x, acum, B, s, **dims, FROM_LAST=True, PACKED=joint, num_warps=_WARPS, num_stages=_STAGES
@@ -240,8 +235,6 @@ class _SSDInter(torch.autograd.Function):
                 C, acum, hin, y_diag, flat, D if skip else flat, y, chunks, flat.stride(0), **out, SKIP=skip,
                 num_warps=_OUT_WARPS, num_stages=_OUT_STAGES,
             )  # fmt: skip
-        if replay is not None:
-            replay.update(y=y.detach(), hin=hin.detach(), final=final.detach())
         ctx.save_for_backward(x, acum, B, C, hin, owner, gram)
         ctx.mark_non_differentiable(final)
         return y, final
@@ -305,7 +298,7 @@ class _SSDInter(torch.autograd.Function):
         if joint:
             dG, da_diag = gram_grads(dy, x, acum, gram)
             da = da + da_diag
-        return dx, da, None, dB, dC, None if joint else dy, None, dresidual, None, None, None, dG
+        return dx, da, None, dB, dC, None if joint else dy, None, dresidual, None, None, dG
 
 
 def ssd_inter(
@@ -317,7 +310,6 @@ def ssd_inter(
     y_diag: torch.Tensor | None,
     chunk_owner: torch.Tensor | None = None,
     skip: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
-    replay: dict | None = None,
     gram: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """``x [b, c, l, h, p]`` (dt applied), ``a [b, c, l, h]`` (A * dt), its ``cumulative_decay``, ``B`` and
@@ -332,10 +324,8 @@ def ssd_inter(
     einsums copy their permuted operands.
 
     With ``gram [b,c,g,l,l]`` (the per-group C B^T), B and C are packed as ``[b,c,g,l,n]``. The read-out
-    computes the diagonal in place of taking ``y_diag``; its backward also returns the score gradient to gram.
-    ``replay``, if provided, is one reentrant checkpoint frame's slot for this call. Its first (no-grad) pass
-    retains only the scan output and the states needed to skip the read-out during recompute."""
+    computes the diagonal in place of taking ``y_diag``; its backward also returns the score gradient to gram."""
     residual, hidden, D = skip or (None, None, None)
     if skip is not None:
         hidden, D = hidden.detach(), D.detach()
-    return _SSDInter.apply(x, a, acum, B, C, y_diag, chunk_owner, residual, hidden, D, replay, gram)
+    return _SSDInter.apply(x, a, acum, B, C, y_diag, chunk_owner, residual, hidden, D, gram)

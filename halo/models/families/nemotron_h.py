@@ -21,7 +21,7 @@ from halo.kernels.ssd_edges import scan_in
 from halo.kernels.ssd_inter import ssd_inter
 from halo.kernels.ssd_intra import cumulative_decay, ssd_intra
 from halo.models.attention.tensor_memo import TensorMemo
-from halo.models.gradient_checkpointing import active_recompute_scope, patch_layer_forward
+from halo.models.gradient_checkpointing import patch_layer_forward
 from halo.models.kernel_warmups import register_kernel_warmup
 from halo.models.row_documents import row_documents
 from halo.models.unread_projection import unread_projections
@@ -98,11 +98,6 @@ def _edge_kernels_fit(hidden_states, D, chunk_size, state_size, groups, plain: b
     return _intra_kernel_fits(chunked, heads // groups) and _inter_kernel_fits(chunked, state_size)
 
 
-# Only a small reentrant scan retains the read-out and entering states across the checkpoint boundary. With one
-# Lightning microbatch in flight this costs 5.80 GiB across 23 mixers at 8k x 1, and zero at the long-context peak.
-_READOUT_CACHE_BYTES = 272 * 2**20
-
-
 def _joint_scan_fits(x, groups, state):
     """The group-folded IEEE bmm + diagonal kernel layout measured on Hopper. No change to a TF32-enabled matmul."""
     return (
@@ -174,7 +169,7 @@ def _grouped_chunk_scan(
     if edges and not fused:
         raise RuntimeError("The scan's edge kernels ran without its own: the residual holds no value.")
     acum = cumulative_decay(A) if kernels else None
-    gram = replay = None
+    gram = None
     if fused and _joint_scan_fits(x, groups, state_size):
         # Convert the conv's slices straight into the layout of the three cuBLAS projections, rather than casting
         # and then copying them for every contraction. The state and group reductions read this same layout.
@@ -183,16 +178,12 @@ def _grouped_chunk_scan(
         )
         gram = torch.matmul(C, B.transpose(-1, -2))
         y_diag = None
-        cache_bytes = x.nbytes + batch * (chunks + 1) * heads * head_dim * state_size * 4
-        scope = active_recompute_scope()
-        if scope is not None and cache_bytes <= _READOUT_CACHE_BYTES:
-            replay = scope.reentrant_replay_slot(_grouped_chunk_scan, "readout")
     else:
         B, C = in_chunks(B.float()), in_chunks(C.float())
         y_diag = ssd_intra(x, A, acum, B, C) if kernels else None
     if fused:
         skip = (residual, hidden_states, D) if edges else None
-        y, final_state = ssd_inter(x, A, acum, B, C, y_diag, chunk_owner, skip, replay, gram)
+        y, final_state = ssd_inter(x, A, acum, B, C, y_diag, chunk_owner, skip, gram)
         output = y.reshape(batch, -1, heads, head_dim)
         if not edges:
             output = output + residual
