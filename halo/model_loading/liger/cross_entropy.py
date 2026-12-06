@@ -177,7 +177,7 @@ def _trained_positions(hidden_states: torch.Tensor, labels, shift_labels, ignore
     if shift_labels is None:
         # As LigerForCausalLMLoss shifts them: token < n predicts n, and the last of a row gets an ignored label.
         shift_labels = F.pad(labels, (0, 1), value=ignore_index)[..., 1:]
-        pads = shift_labels.numel() // shift_labels.shape[-1]
+        pads = shift_labels[..., :1].numel()  # one per row, none on an empty one
     flat_labels = shift_labels.reshape(-1).to(hidden_states.device)
     trained = (flat_labels != ignore_index).nonzero(as_tuple=True)[0]
     if trained.numel() in (0, flat_labels.numel() - pads):  # nothing ignored but the shift's own pads
