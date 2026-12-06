@@ -145,5 +145,19 @@ def test_the_loss_budget_follows_the_caller(monkeypatch, given, seen):
     assert taken == [seen]
 
 
+@pytest.mark.parametrize("shifted", [False, True])
+def test_a_row_with_no_ignored_label_keeps_every_position(shifted):
+    """The shift ignores the last label of a row, and that alone selects nothing. One ignored label does."""
+    ignored = cross_entropy.LABEL_IGNORE_INDEX
+    hidden = torch.randn(2, 8, 4)
+    labels = torch.arange(16).reshape(2, 8)
+    given = (None, labels) if shifted else (labels, None)
+    states, _, _ = cross_entropy._trained_positions(hidden, *given, ignored)
+    assert states is hidden
+    labels[0, 3] = ignored
+    states, _, kept = cross_entropy._trained_positions(hidden, *given, ignored)
+    assert states.shape == (15 if shifted else 13, 4) and ignored not in kept
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))

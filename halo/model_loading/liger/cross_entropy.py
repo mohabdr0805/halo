@@ -173,12 +173,14 @@ def _trained_positions(hidden_states: torch.Tensor, labels, shift_labels, ignore
     the vocabulary, forward and twice backward, and a position with an ignored label adds a zero to the loss and to
     each gradient: under ``train_on_completions_only`` those are the prompt's. Their count is read back from the
     device, as the fused loss reads it right after."""
+    pads = 0
     if shift_labels is None:
-        # As LigerForCausalLMLoss shifts them: token < n predicts n.
+        # As LigerForCausalLMLoss shifts them: token < n predicts n, and the last of a row gets an ignored label.
         shift_labels = F.pad(labels, (0, 1), value=ignore_index)[..., 1:]
+        pads = shift_labels.numel() // shift_labels.shape[-1]
     flat_labels = shift_labels.reshape(-1).to(hidden_states.device)
     trained = (flat_labels != ignore_index).nonzero(as_tuple=True)[0]
-    if trained.numel() in (0, flat_labels.numel()):
+    if trained.numel() in (0, flat_labels.numel() - pads):  # nothing ignored but the shift's own pads
         return hidden_states, None, shift_labels.contiguous()
     rows = _SelectRows.apply(hidden_states.reshape(-1, hidden_states.shape[-1]), trained)
     return rows, None, flat_labels.index_select(0, trained)
