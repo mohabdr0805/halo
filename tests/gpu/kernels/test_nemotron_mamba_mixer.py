@@ -498,6 +498,17 @@ def test_the_recompute_stays_under_its_bar(device: torch.device, tokens: int) ->
     assert per_token <= _RECOMPUTE_MB_PER_TOKEN, f"{per_token} MB/token"
 
 
+def _head_by_head(check) -> None:
+    """The check on the scan that projects head by head: what a GPU or a matmul precision that the group projection
+    doesn't take runs."""
+    fits = nemotron_h._joint_scan_fits
+    nemotron_h._joint_scan_fits = lambda x, groups: False
+    try:
+        check()
+    finally:
+        nemotron_h._joint_scan_fits = fits
+
+
 def _layer_milliseconds(device: torch.device, lengths: tuple[int, ...] | None) -> float:
     """One layer's reentrant forward and backward, median over a few passes after the first."""
     block = _block(device)
@@ -583,6 +594,13 @@ def run(ctx):
             checks,
             f"the_recompute_stays_under_its_bar[{tokens}]",
             functools.partial(test_the_recompute_stays_under_its_bar, device, tokens),
+        )
+    # Both shapes take the group projection on Hopper, so the head-by-head scan gets its own checks.
+    for check in (test_the_kernels_equal_upstreams_at_fp64_in_a_batch, test_a_loss_on_one_document_reaches_no_other):
+        record_check(
+            checks,
+            f"{check.__name__.removeprefix('test_')}[head-by-head]",
+            functools.partial(_head_by_head, functools.partial(check, device)),
         )
     metrics = {"layer_ms[whole_row]": _layer_milliseconds(device, None)}
     metrics.update({f"layer_ms[{name}]": _layer_milliseconds(device, lengths) for name, lengths in _DOCUMENTS.items()})
