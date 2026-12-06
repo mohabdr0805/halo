@@ -39,7 +39,7 @@ The scan is the Mamba-2 SSD algorithm (https://arxiv.org/abs/2405.21060), that T
 ## Limits
 
 - the kernels are tuned on H100 and H200 at Lightning's shape (chunk 128, head_dim 64, state 128), and I didn't measure them on B200 or B300
-- the one product per group of heads only runs at Lightning's exact shape (64 heads in 8 groups) on Hopper, with the fp32 matmul precision at `highest`, and anything else keeps the kernel that projects head by head. It writes the projected state to memory, and the warm-up compiles 7 more kernel variants for it (27 against 20)
+- the one product per group of heads only runs on Hopper, with the fp32 matmul precision at `highest` and several heads in a group, and anything else keeps the kernel that projects head by head. The mixer's GPU tests run it at Lightning's shape (64 heads in 8 groups) and at Super VL's (128 in 8). It writes the projected state to memory, and the warm-up compiles 7 more kernel variants for it (27 against 20)
 - the projection skip and the kernels of the scan's two ends start at 4,096 tokens in a micro-batch, so 1k and 2k at batch 1 don't gain from them, and the two ends also need a row of whole chunks
 - a shape the kernels don't take runs Halo's einsum scan, and with an initial state or a final state that needs a gradient the passing between chunks goes back to its einsums
 - the score tile C B^T of each chunk is still written to memory, once per group of heads, by a cuBLAS product
