@@ -65,8 +65,8 @@ def _skippable(path: tuple[nn.Module | None, ...]) -> bool:
 
 @contextlib.contextmanager
 def unread_projections(layer: nn.Module, projections: Iterable[tuple[nn.Module | None, ...]]) -> Iterator[None]:
-    """In ``layer``'s own reentrant recompute, ``projections`` compute no value. Each is the modules from ``layer`` down
-    to it, and has to feed ``layer``'s output and nothing else, through adds and views. A projection with a bias, an
+    """In ``layer``'s own reentrant recompute, ``projections`` compute no value. Each is the modules under ``layer``
+    down to it, and has to feed ``layer``'s output and nothing else, through adds and views. A projection with a bias, an
     adapter, a forward of its own, or a forward hook on its path runs whole."""
     scope = active_recompute_scope()
     skipped = []
