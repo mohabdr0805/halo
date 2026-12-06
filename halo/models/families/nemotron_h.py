@@ -372,6 +372,7 @@ def _patch_block() -> None:
 
     @functools.wraps(original_forward)
     def forward(self, *args, **kwargs):
+        # The block's own hooks, such as FSDP2's, run around the checkpointed forward and not in its recompute.
         with unread_projections(self, _last_projections(self.mixer)):
             return original_forward(self, *args, **kwargs)
 
