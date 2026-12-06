@@ -98,10 +98,12 @@ def _edge_kernels_fit(hidden_states, D, chunk_size, state_size, groups, plain: b
     return _intra_kernel_fits(chunked, heads // groups) and _inter_kernel_fits(chunked, state_size)
 
 
-def _joint_scan_fits(x, groups, state):
-    """The group-folded IEEE bmm + diagonal kernel layout measured on Hopper. No change to a TF32-enabled matmul."""
+def _joint_scan_fits(x, groups):
+    """The group-folded IEEE bmm + diagonal kernel layout, for groups of several heads, measured on Hopper. No change
+    to a TF32-enabled matmul."""
     return (
-        (*x.shape[2:], groups, state) == (128, 64, 64, 8, 128)
+        x.is_cuda
+        and x.shape[3] > groups
         and torch.get_float32_matmul_precision() == "highest"
         and torch.cuda.get_device_capability(x.device)[0] == 9
     )
@@ -170,7 +172,7 @@ def _grouped_chunk_scan(
         raise RuntimeError("The scan's edge kernels ran without its own: the residual holds no value.")
     acum = cumulative_decay(A) if kernels else None
     gram = None
-    if fused and _joint_scan_fits(x, groups, state_size):
+    if fused and _joint_scan_fits(x, groups):
         # Convert the conv's slices straight into the layout of the three cuBLAS projections, rather than casting
         # and then copying them for every contraction. The state and group reductions read this same layout.
         B, C = (
@@ -429,7 +431,7 @@ def _warm_mixer_kernels(
         if inter:
             owner = torch.arange(2, device=device)
             outputs += [ssd_inter(x, a, acum, B, C, outputs[0], chunk_owner)[0] for chunk_owner in (None, owner)]
-    joint = inter and _joint_scan_fits(x, groups, state)
+    joint = inter and _joint_scan_fits(x, groups)
     if joint:
         Bg, Cg = B.transpose(2, 3).contiguous(), C.transpose(2, 3).contiguous()
         gram = torch.matmul(Cg, Bg.transpose(-1, -2))

@@ -586,7 +586,7 @@ def run(ctx):
         )
     metrics = {"layer_ms[whole_row]": _layer_milliseconds(device, None)}
     metrics.update({f"layer_ms[{name}]": _layer_milliseconds(device, lengths) for name, lengths in _DOCUMENTS.items()})
-    # Lightning's 64 heads take the scan's one projection per group, which the release's 128 don't.
+    # The same checks at Lightning's shape, 64 heads in 8 groups where the release has 128.
     global _config
     _config = nemotron_h_lightning_config()
     for check in (
