@@ -1,10 +1,13 @@
-# Two H200 (Modal), one container, 2026-12-06 (97123078), rank 0's medians of 15 passes, 3 rounds (min to max of the rounds).
-  1024 stock                       5.23 ms (5.17 to 5.33)
-  1024 + relu2 kernel              5.08 ms (5.01 to 5.28)
-  1024 + unread expert output      5.01 ms (4.89 to 5.12)
-  8192 stock                      15.01 ms (14.98 to 15.89)
-  8192 + relu2 kernel             13.07 ms (13.05 to 13.56)
-  8192 + unread expert output     12.30 ms (12.18 to 13.38)
- 49152 stock                      81.12 ms (80.45 to 81.29)
- 49152 + relu2 kernel             71.13 ms (70.30 to 71.43)
- 49152 + unread expert output     65.62 ms (64.90 to 66.13)
+# Two H200 (Modal), one container, 2026-12-06 (97123078), rank 0's medians of 15 passes, 3 rounds (min to max of the rounds). The relu2 lines time one forward and one backward launch.
+  1024 stock                       5.81 ms (5.73 to 6.78)
+  1024 + relu2 kernel              5.73 ms (5.71 to 5.88)
+  1024 + unread expert output      5.78 ms (5.61 to 7.03)
+  1024 relu2 alone, 6144 rows of 1856: 0.083 ms masked on every block, 0.051 ms on the last
+  8192 stock                      15.20 ms (15.18 to 16.16)
+  8192 + relu2 kernel             13.39 ms (13.30 to 13.45)
+  8192 + unread expert output     12.37 ms (12.36 to 12.89)
+  8192 relu2 alone, 49152 rows of 1856: 0.481 ms masked on every block, 0.236 ms on the last
+ 49152 stock                      81.11 ms (79.21 to 81.43)
+ 49152 + relu2 kernel             70.74 ms (70.31 to 70.80)
+ 49152 + unread expert output     65.81 ms (65.54 to 66.04)
+ 49152 relu2 alone, 294912 rows of 1856: 2.740 ms masked on every block, 1.287 ms on the last

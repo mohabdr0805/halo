@@ -1,6 +1,7 @@
 """What each MoE change brings on two GPUs, at Lightning's shape: a MoE layer's forward and backward with its experts
 split over the two ranks and a reentrant checkpoint, one change after the other in an order that alternates between
-rounds. Run from the repository's root :
+rounds, then relu2 alone on one rank's routed rows, with a mask on every block and on the last one only. Run from the
+repository's root :
 MASTER_PORT=29511 torchrun --nproc_per_node=2 competition/bench/moe_ablation.py 1024 8192 49152"""
 
 import functools
@@ -11,6 +12,8 @@ import time
 import torch
 import torch.distributed as dist
 import torch.nn as nn
+import triton
+import triton.language as tl
 from torch.utils.checkpoint import checkpoint
 from transformers.activations import ReLUSquaredActivation
 from transformers.models.nemotron_h.configuration_nemotron_h import NemotronHConfig
@@ -20,6 +23,7 @@ from halo.distributed.expert_parallel.deepep.capacity import bump_forward_genera
 from halo.distributed.expert_parallel.moe_layer.layer import named_ep_layers
 from halo.distributed.expert_parallel.parallelize import apply_ep_layers
 from halo.distributed.parallelism_config import ParallelismConfig
+from halo.kernels.relu2 import _BLOCK, _relu2_kernel, _relu2_tile
 from halo.models.families.nemotron_h import apply_nemotron_h_patches
 from halo.models.gradient_checkpointing import scoped_checkpoint_func
 from tests.common.nemotron_h import nemotron_h_lightning_config
@@ -95,6 +99,37 @@ def layer(tokens: int) -> None:
         log(f"{tokens:6d} {STEPS[step]:24s} {statistics.median(times):7.2f} ms {spread}")
 
 
+@triton.jit(do_not_specialize=["size"])
+def _masked_relu2(x_ptr, grad_ptr, out_ptr, size, BACKWARD: tl.constexpr, BLOCK: tl.constexpr):
+    # relu2 with the mask on every block.
+    offs = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
+    _relu2_tile(x_ptr, grad_ptr, out_ptr, offs, offs < size, BACKWARD)
+
+
+def relu2_alone(tokens: int) -> None:
+    """One forward and one backward launch on a rank's routed rows, top-k per token."""
+    rows, width = config.num_experts_per_tok * tokens, config.moe_intermediate_size
+    x = torch.randn(rows, width, device=device).bfloat16()
+    grad = torch.randn(rows, width, device=device).bfloat16()
+    kernels = (_masked_relu2, _relu2_kernel)
+    outs = [torch.empty_like(x) for _ in kernels]
+    grid = (triton.cdiv(x.numel(), _BLOCK),)
+
+    def run(kernel, out) -> None:
+        for backward in (False, True):
+            kernel[grid](x, grad, out, x.numel(), BACKWARD=backward, BLOCK=_BLOCK)
+
+    rounds = [[] for _ in kernels]
+    for index in range(ROUNDS):
+        for which in sorted(range(len(kernels)), reverse=index % 2 == 1):
+            rounds[which].append(timed(functools.partial(run, kernels[which], outs[which])))
+    assert torch.equal(outs[0].view(torch.int16), outs[1].view(torch.int16))
+    every, last = (statistics.median(times) for times in rounds)
+    shape = f"{rows} rows of {width}"
+    log(f"{tokens:6d} relu2 alone, {shape}: {every:.3f} ms masked on every block, {last:.3f} ms on the last")
+
+
 for tokens in [int(argument) for argument in sys.argv[1:]] or [1024, 8192, 49152]:
     layer(tokens)
+    relu2_alone(tokens)
 dist.destroy_process_group()
