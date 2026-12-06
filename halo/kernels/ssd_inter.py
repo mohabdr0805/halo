@@ -75,9 +75,9 @@ def _pass_fwd(
     tl.store(final_ptr + (b * H + h) * PN + r, state)
 
 
-@triton.jit(do_not_specialize=["chunks", "s_row"])
+@triton.jit(do_not_specialize=["s_row"])
 def _out_fwd(
-    c_ptr, acum_ptr, hin_ptr, ydiag_ptr, hs_ptr, d_ptr, y_ptr, chunks, s_row,
+    c_ptr, acum_ptr, hin_ptr, ydiag_ptr, hs_ptr, d_ptr, y_ptr, s_row,
     L: tl.constexpr, H: tl.constexpr, G: tl.constexpr, P: tl.constexpr, N: tl.constexpr, BL: tl.constexpr,
     PREC: tl.constexpr, SKIP: tl.constexpr,
 ):  # fmt: skip
@@ -103,9 +103,9 @@ def _out_fwd(
     tl.store(y_ptr + offs, y)
 
 
-@triton.jit(do_not_specialize=["chunks"])
+@triton.jit
 def _group_sum(
-    v_ptr, acum_ptr, s_ptr, out_ptr, c_ptr, dacum_ptr, chunks,
+    v_ptr, acum_ptr, s_ptr, out_ptr, c_ptr, dacum_ptr,
     L: tl.constexpr, H: tl.constexpr, G: tl.constexpr, P: tl.constexpr, N: tl.constexpr, BL: tl.constexpr,
     PREC: tl.constexpr, READ_OUT: tl.constexpr, PACKED: tl.constexpr = False,
 ):  # fmt: skip
@@ -116,7 +116,6 @@ def _group_sum(
     rl = tl.program_id(2) * BL + tl.arange(0, BL)
     rp = tl.arange(0, P)
     rn = tl.arange(0, N)
-    srow = bc
     krow = (bc * G + g) * L + rl if PACKED else (bc * L + rl) * G + g
     if READ_OUT:
         ct = tl.load(c_ptr + krow[:, None] * N + rn[None, :])
@@ -127,7 +126,7 @@ def _group_sum(
         if not READ_OUT:
             a = tl.load(acum_ptr + (bc * L + L - 1) * H + h) - a
         e = tl.exp(a.to(tl.float32))
-        st = tl.load(s_ptr + (srow * H + h) * (P * N) + rp[:, None] * N + rn[None, :])  # [P, N]
+        st = tl.load(s_ptr + (bc * H + h) * (P * N) + rp[:, None] * N + rn[None, :])  # [P, N]
         v = tl.load(v_ptr + ((bc * L + rl[:, None]) * H + h) * P + rp[None, :]) * e[:, None]
         t = tl.dot(v, st, input_precision=PREC)
         acc += t
@@ -232,7 +231,7 @@ class _SSDInter(torch.autograd.Function):
             y = torch.empty_like(x)
             out = dims | {"BL": _OUT_BL}
             _out_fwd[(batch * chunks, heads, length // _OUT_BL)](
-                C, acum, hin, y_diag, flat, D if skip else flat, y, chunks, flat.stride(0), **out, SKIP=skip,
+                C, acum, hin, y_diag, flat, D if skip else flat, y, flat.stride(0), **out, SKIP=skip,
                 num_warps=_OUT_WARPS, num_stages=_OUT_STAGES,
             )  # fmt: skip
         ctx.save_for_backward(x, acum, B, C, hin, owner, gram)
@@ -257,7 +256,7 @@ class _SSDInter(torch.autograd.Function):
         dC = torch.empty_like(C)
         dacum = torch.empty(batch, chunks, length, heads, **f32)
         _group_sum[(batch * chunks, groups, length // _BL)](
-            dy, acum, hin, dC, C, dacum, chunks, **dims, READ_OUT=True, PACKED=joint, num_warps=_WARPS
+            dy, acum, hin, dC, C, dacum, **dims, READ_OUT=True, PACKED=joint, num_warps=_WARPS
         )
         ds = torch.empty_like(dh)
         dlast = torch.empty(batch, chunks, heads, pn // _BLK, **f32)
@@ -270,7 +269,7 @@ class _SSDInter(torch.autograd.Function):
         # ds is dead before allocating dx, and the projection before allocating dG.
         dB = torch.empty_like(B)
         _group_sum[(batch * chunks, groups, length // _BL)](
-            x, acum, ds, dB, x, x, chunks, **dims, READ_OUT=False, PACKED=joint, num_warps=_WARPS, num_stages=_STAGES
+            x, acum, ds, dB, x, x, **dims, READ_OUT=False, PACKED=joint, num_warps=_WARPS, num_stages=_STAGES
         )
         w = torch.empty(batch, chunks, length, heads, **f32)
         if joint and torch.get_float32_matmul_precision() == "highest":
