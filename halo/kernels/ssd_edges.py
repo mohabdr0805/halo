@@ -1,9 +1,8 @@
 """Triton kernels for the two ends of the Mamba-2 chunked scan (SSD): the scan's input ``x = hidden * dt`` read from
 the mixer's own dtype, and the backward of both ends, the output's ``D * hidden`` being added by the read-out of
-:func:`halo.kernels.ssd_inter.ssd_inter` as it writes. Eager, the fp32 copy of
-``hidden``, the two products and the sum are four round trips of ``[tokens, heads * head_dim]`` fp32 through memory
-per pass, and eight in the backward. The same fp32 products and sums, one rounding to the input's dtype at the end as
-the eager cast's backward does, and each program owns its outputs: no atomic, and a run is repeatable."""
+:func:`halo.kernels.ssd_inter.ssd_inter` as it writes. Eager, the fp32 copy of ``hidden``, the two products and the
+sum are four round trips of ``[tokens, heads * head_dim]`` fp32 per pass, eight in the backward. Here the same fp32
+products and sums, one rounding to the input's dtype at the end, and each program owns its outputs: no atomic."""
 
 from __future__ import annotations
 

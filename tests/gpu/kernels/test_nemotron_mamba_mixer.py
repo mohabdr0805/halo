@@ -596,24 +596,43 @@ def run(ctx):
             functools.partial(test_the_recompute_stays_under_its_bar, device, tokens),
         )
     # Both shapes take the group projection on Hopper, so the head-by-head scan gets its own checks.
-    for check in (test_the_kernels_equal_upstreams_at_fp64_in_a_batch, test_a_loss_on_one_document_reaches_no_other):
-        record_check(
-            checks,
-            f"{check.__name__.removeprefix('test_')}[head-by-head]",
-            functools.partial(_head_by_head, functools.partial(check, device)),
-        )
+    record_check(
+        checks,
+        "the_kernels_equal_upstreams_at_fp64_in_a_batch[head-by-head]",
+        functools.partial(
+            _head_by_head, functools.partial(test_the_kernels_equal_upstreams_at_fp64_in_a_batch, device)
+        ),
+    )
+    record_check(
+        checks,
+        "a_loss_on_one_document_reaches_no_other[head-by-head]",
+        functools.partial(_head_by_head, functools.partial(test_a_loss_on_one_document_reaches_no_other, device)),
+    )
     metrics = {"layer_ms[whole_row]": _layer_milliseconds(device, None)}
     metrics.update({f"layer_ms[{name}]": _layer_milliseconds(device, lengths) for name, lengths in _DOCUMENTS.items()})
     # The same checks at Lightning's shape, 64 heads in 8 groups where the release has 128.
     global _config
     _config = nemotron_h_lightning_config()
-    for check in (
-        test_the_warm_up_leaves_no_kernel_to_compile,
-        test_the_kernels_equal_upstreams_at_fp64_in_a_batch,
-        test_the_edge_kernels_equal_the_eager_ends,
-        test_a_loss_on_one_document_reaches_no_other,
-    ):
-        record_check(checks, f"{check.__name__.removeprefix('test_')}[lightning]", functools.partial(check, device))
+    record_check(
+        checks,
+        "the_warm_up_leaves_no_kernel_to_compile[lightning]",
+        functools.partial(test_the_warm_up_leaves_no_kernel_to_compile, device),
+    )
+    record_check(
+        checks,
+        "the_kernels_equal_upstreams_at_fp64_in_a_batch[lightning]",
+        functools.partial(test_the_kernels_equal_upstreams_at_fp64_in_a_batch, device),
+    )
+    record_check(
+        checks,
+        "the_edge_kernels_equal_the_eager_ends[lightning]",
+        functools.partial(test_the_edge_kernels_equal_the_eager_ends, device),
+    )
+    record_check(
+        checks,
+        "a_loss_on_one_document_reaches_no_other[lightning]",
+        functools.partial(test_a_loss_on_one_document_reaches_no_other, device),
+    )
     record_check(
         checks,
         "the_final_state_keeps_its_gradient[lightning]",
