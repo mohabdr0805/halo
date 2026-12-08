@@ -16,8 +16,8 @@ _BL, _PREC = 32, "ieee"
 # The apply kernel, forward and dx, best of a sweep on H200 at 8k tokens (1, 2, 4, 8 warps x 1 to 4 stages), every
 # output bit for bit the same.
 _WARPS, _STAGES = 2, 2
-# The fused dG and dA kernel, best of a sweep on H200 (1, 2, 4, 8 warps x 1, 2, 3 stages) at 8k and 49k tokens.
-_DGDA_WARPS, _DGDA_STAGES = 1, 1
+# The fused dG and dA kernel, best of a sweep on H200 (1, 2 warps x 1, 2 stages) at 1k, 8k and 49k tokens.
+_DGDA_WARPS, _DGDA_STAGES = 1, 2
 
 
 @triton.jit
@@ -84,36 +84,47 @@ def _dgda_kernel(
     L: tl.constexpr, H: tl.constexpr, G: tl.constexpr, P: tl.constexpr, BL: tl.constexpr, PREC: tl.constexpr,
 ):  # fmt: skip
     # dG and the decay's gradient from one product per head: D = decay * <dy[l], x[s]>, dG = sum over the group's heads
-    # of D, Q = D * G. d/da[k] = sum over l >= k > s of Q[l, s]: this program's rows l give part[lb, k], summed by the
-    # caller. Walking s in order, each head's carry holds sum_{s' < s} Q; the G tile loads once for the group.
+    # of D, Q = D * G, d/da[k] = sum over l >= k > s of Q[l, s]. One program per tile (lb, sb), sb <= lb, so no carry
+    # between tiles: each writes its share of every k to its own slot of part, summed by the caller. On the diagonal,
+    # a row scan of Q read at k = s + 1. Below it, every row is past the block sb and every column before the block lb:
+    # the running column sums go to k in block sb, the tile's total to the blocks between, and the running row sums
+    # taken from the end to k in block lb. Only additions, no difference of sums.
     bc = tl.program_id(0).to(tl.int64)
     g = tl.program_id(1)
-    lb = tl.program_id(2)
-    rl = lb * BL + tl.arange(0, BL)
+    t = tl.program_id(2)
+    lb = t * 0
+    for i in tl.static_range(1, L // BL):
+        lb += (t >= i * (i + 1) // 2).to(tl.int32)
+    sb = t - lb * (lb + 1) // 2
+    rb = tl.arange(0, BL)
+    rl = lb * BL + rb
+    rs = sb * BL + rb
     rp = tl.arange(0, P)
     HPG: tl.constexpr = H // G
-    rq = tl.arange(0, HPG)
     g_off = (bc * G + g) * L * L
-    carry = tl.zeros((HPG, BL), dtype=tl.float32)  # row q: head q's carry
-    for sb in range(0, lb + 1):
-        rs = sb * BL + tl.arange(0, BL)
-        gt = tl.load(g_ptr + g_off + rl[:, None] * L + rs[None, :])
-        acc = tl.zeros((BL, BL), dtype=tl.float32)
-        for q in range(0, HPG):
-            h = g * HPG + q
-            x_off = bc * L * H * P + h * P
-            dy = tl.load(dy_ptr + x_off + rl[:, None] * (H * P) + rp[None, :])
-            xt = tl.load(x_ptr + x_off + rp[:, None] + rs[None, :] * (H * P))
-            d = tl.dot(dy, xt, input_precision=PREC) * _decay(acum_ptr, bc * L * H + h, rl, rs, H)
-            acc += d
-            qq = d * gt
-            mine = rq[:, None] == q
-            c = tl.sum(tl.where(mine, carry, 0.0), axis=0)
-            r = c[:, None] + tl.cumsum(qq, axis=1)  # sum over s' <= s of Q[l, s'], what k = s + 1 reads
+    p_off = (bc * ((L // BL) * (L // BL + 1) // 2) + t) * L * H
+    gt = tl.load(g_ptr + g_off + rl[:, None] * L + rs[None, :])
+    acc = tl.zeros((BL, BL), dtype=tl.float32)
+    for q in range(0, HPG):
+        h = g * HPG + q
+        x_off = bc * L * H * P + h * P
+        dy = tl.load(dy_ptr + x_off + rl[:, None] * (H * P) + rp[None, :])
+        xt = tl.load(x_ptr + x_off + rp[:, None] + rs[None, :] * (H * P))
+        d = tl.dot(dy, xt, input_precision=PREC) * _decay(acum_ptr, bc * L * H + h, rl, rs, H)
+        acc += d
+        qq = d * gt
+        if lb == sb:
+            r = tl.cumsum(qq, axis=1)  # sum over s' <= s of Q[l, s'], what k = s + 1 reads
             part = tl.sum(tl.where(rl[:, None] > rs[None, :], r, 0.0), axis=0)
-            tl.store(part_ptr + (bc * (L // BL) + lb) * L * H + (rs + 1) * H + h, part, mask=rs + 1 < L)
-            carry += tl.where(mine, tl.sum(qq, axis=1)[None, :], 0.0)
-        tl.store(dg_ptr + g_off + rl[:, None] * L + rs[None, :], acc)
+            tl.store(part_ptr + p_off + (rs + 1) * H + h, part, mask=rb + 1 < BL)
+        else:
+            tl.store(part_ptr + p_off + (rs + 1) * H + h, tl.cumsum(tl.sum(qq, axis=0), axis=0), mask=rb + 1 < BL)
+            row = tl.sum(qq, axis=1)
+            tl.store(part_ptr + p_off + rl * H + h, tl.cumsum(row, axis=0, reverse=True))
+            total = tl.zeros((BL,), dtype=tl.float32) + tl.sum(row, axis=0)
+            for kb in range(sb + 1, lb):
+                tl.store(part_ptr + p_off + (kb * BL + rb) * H + h, total)
+    tl.store(dg_ptr + g_off + rl[:, None] * L + rs[None, :], acc)
 
 
 def _apply(v: torch.Tensor, acum: torch.Tensor, G: torch.Tensor, transpose: bool) -> torch.Tensor:
@@ -150,9 +161,10 @@ class _SSDIntra(torch.autograd.Function):
 
 def gram_grads(dy, x, acum, G):
     batch, chunks, length, heads = acum.shape
+    blocks = length // _BL
     dG = torch.zeros_like(G)
-    part = torch.zeros(batch * chunks, length // _BL, length, heads, device=x.device, dtype=torch.float32)
-    _dgda_kernel[(batch * chunks, G.shape[2], length // _BL)](
+    part = torch.zeros(batch * chunks, blocks * (blocks + 1) // 2, length, heads, device=x.device, dtype=torch.float32)
+    _dgda_kernel[(batch * chunks, G.shape[2], blocks * (blocks + 1) // 2)](
         dy, x, acum, G, dG, part,
         L=length, H=heads, G=G.shape[2], P=x.shape[-1], BL=_BL, PREC=_PREC,
         num_warps=_DGDA_WARPS, num_stages=_DGDA_STAGES,
