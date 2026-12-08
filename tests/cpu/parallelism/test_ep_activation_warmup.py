@@ -36,6 +36,8 @@ NEGATIVE_CONTROL_CASES = (("gpt_oss", "ep2"), ("qwen3_moe", "ep1"), ("qwen3_5_mo
 
 
 class _RecordingDispatcher:
+    wire_hidden = HIDDEN
+
     def __init__(self, events: list):
         self.events = events
 

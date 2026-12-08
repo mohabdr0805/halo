@@ -418,9 +418,11 @@ class _UnfusedWeightedUnpermute:
     them."""
 
     @staticmethod
-    def apply(expert_out, weights, sorted_token_idx, inv_map):
+    def apply(expert_out, weights, sorted_token_idx, inv_map, out_width=0):
         weighted = expert_out * weights.unsqueeze(-1)
-        return weighted.new_zeros((inv_map.shape[0], weighted.shape[-1])).index_add(0, sorted_token_idx, weighted)
+        out = weighted.new_zeros((inv_map.shape[0], out_width or weighted.shape[-1]))
+        out[:, : weighted.shape[-1]].index_add_(0, sorted_token_idx, weighted)
+        return out
 
 
 def pin_unfused_expert_sum(ctx) -> None:

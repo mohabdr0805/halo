@@ -868,6 +868,9 @@ MANIFEST: dict[str, TestSpec] = {
     "parallelism/ep/test_ep_long_context.py": TestSpec(
         nproc=8, markers=("gpu", "full", "8gpu", "ep", "moe", "gptoss"), timeout=1200
     ),
+    "parallelism/ep/test_ep_padded_wire.py": TestSpec(
+        nproc=2, markers=("gpu", "core", "2gpu", "ep", "moe", "nemotron"), timeout=600
+    ),
     # Each row loads its checkpoint twice: the rank-0 reference, then the parallel model.
     "parallelism/ep/test_ep_modes_vs_reference.py": TestSpec(
         nproc=2,

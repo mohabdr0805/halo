@@ -630,6 +630,7 @@ def fixed_chat_batch(
 class GroupedSortLayer(SimpleNamespace):
     """A stand-in with only what ``EPMoELayerBase._sort_tokens_for_grouped_mm`` reads off ``self``."""
 
+    hidden_dim = 0
     _require_recv_counts = EPMoELayerBase._require_recv_counts
 
 

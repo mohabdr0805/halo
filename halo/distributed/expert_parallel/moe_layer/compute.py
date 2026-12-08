@@ -180,7 +180,7 @@ class EPExpertComputeMixin:
                 if grouped:
                     self._warm_expert_gemm(device, dtype, hidden)
                     warm_route_sort_kernels(top_k, self.experts_per_rank, device)
-                    warm_permute_kernels(_WARMUP_TOKENS, hidden, top_k, device, dtype)
+                    warm_permute_kernels(_WARMUP_TOKENS, hidden, top_k, device, dtype, self.dispatcher.wire_hidden)
                 if dispatched:
                     gate_up = torch.zeros((_WARMUP_TOKENS, width), device=device, dtype=dtype, requires_grad=True)
                     torch.autograd.grad(self._warm_expert_activation(gate_up).sum(), gate_up)
@@ -261,11 +261,17 @@ class EPExpertComputeMixin:
             if self._expert_output_is_unread():
                 h = self._expert_hidden(sorted_tokens, lambda x, attr: self._expert_proj(x, attr, offs, output_dtype))
                 weights, bank = sorted_weights.to(output_dtype), self.down_proj.to(output_dtype)
-                return MoEUnreadExpertOutput.apply(h, bank, offs, weights, sorted_token_idx, tokens.shape[0])
+                return MoEUnreadExpertOutput.apply(
+                    h, bank, offs, weights, sorted_token_idx, tokens.shape[0], tokens.shape[-1]
+                )
             expert_out = self._grouped_expert_ffn(sorted_tokens, offs, sorted_expert_ids, output_dtype)
 
         return MoEWeightedUnpermute.apply(
-            expert_out.to(output_dtype).contiguous(), sorted_weights.to(output_dtype), sorted_token_idx, inv_map
+            expert_out.to(output_dtype).contiguous(),
+            sorted_weights.to(output_dtype),
+            sorted_token_idx,
+            inv_map,
+            tokens.shape[-1],
         )
 
     def _expert_output_is_unread(self) -> bool:
@@ -316,7 +322,7 @@ class EPExpertComputeMixin:
         )
         # Atomic-free in both directions: the bf16 ``index_add_`` of the default gather backward and the
         # scatter-back is a CAS-loop atomic, ~1.5 ms per call on the gpt-oss-20b ep8 shape.
-        sorted_tokens = MoEGatherPermute.apply(tokens, sorted_token_idx, inv_map)
+        sorted_tokens = MoEGatherPermute.apply(tokens, sorted_token_idx, inv_map, self.hidden_dim)
         return sorted_tokens, offs, sorted_token_idx, sorted_weights, sorted_expert_ids, inv_map
 
     def _expert_proj(

@@ -152,10 +152,11 @@ def test_full_width_token_all_experts():
 
 
 class _GroupedPathLayer(StubEPLayerBase):
-    def __init__(self, ep_size: int, experts_per_rank: int):
+    def __init__(self, ep_size: int, experts_per_rank: int, hidden_dim: int):
         super().__init__()
         self.ep_size = ep_size
         self.experts_per_rank = experts_per_rank
+        self.hidden_dim = hidden_dim
         self._use_grouped_mm = True
         self.expert_scale = torch.tensor([1.0, 2.0, 3.0], dtype=torch.float64)
 
@@ -174,10 +175,10 @@ def test_the_grouped_path_permutes_atomic_free_at_every_top_k_and_ep_size(monkey
         monkeypatch.setattr(
             cls, "apply", lambda *args, _apply=apply, _name=cls.__name__: calls.append(_name) or _apply(*args)
         )
-    layer = _GroupedPathLayer(ep_size, experts_per_rank=3)
+    recv_n, hidden = 11, 5
+    layer = _GroupedPathLayer(ep_size, experts_per_rank=3, hidden_dim=hidden)
     scale = layer.expert_scale
     g = torch.Generator().manual_seed(top_k * 10 + ep_size)
-    recv_n, hidden = 11, 5
     tokens = torch.randn(recv_n, hidden, dtype=torch.float64, generator=g)
     experts = torch.randint(-1, 5, (recv_n, top_k), generator=g)  # -1 padding; 3..4 are not this rank's.
     weights = torch.rand(recv_n, top_k, dtype=torch.float64, generator=g)
@@ -194,6 +195,38 @@ def test_the_grouped_path_permutes_atomic_free_at_every_top_k_and_ep_size(monkey
         0, rows, tokens[rows] * scale[eids, None] * weights[rows, slots, None]
     )
     _eq(out, expected, f"top_k={top_k} ep_size={ep_size} scatter-back")
+
+
+def test_wire_width_permute_and_unpermute_zero_pad_explicitly():
+    """Explicit wire-width permute slices real cols forward and zeros the padding tail on the way back."""
+    recv_n, width, hidden, wire_width = 17, 4, 6, 12
+    sorted_token_idx, inv_map = _make_routing(recv_n, width, seed=19)
+    n_sorted = sorted_token_idx.numel()
+
+    tokens = torch.randn(recv_n, wire_width, dtype=torch.float64, requires_grad=True)
+    gathered = MoEGatherPermute.apply(tokens, sorted_token_idx, inv_map, hidden)
+    assert gathered.shape == (n_sorted, hidden)
+    _eq(gathered, tokens.detach()[:, :hidden].index_select(0, sorted_token_idx), "padded gather fwd")
+    grad_sorted = torch.randn(n_sorted, hidden, dtype=torch.float64)
+    gathered.backward(grad_sorted)
+    assert tokens.grad.shape == (recv_n, wire_width)
+    ref_g = torch.zeros(recv_n, hidden, dtype=torch.float64).index_add_(0, sorted_token_idx, grad_sorted)
+    _eq(tokens.grad[:, :hidden], ref_g, "padded gather bwd real cols")
+    assert torch.count_nonzero(tokens.grad[:, hidden:]) == 0
+
+    eo = torch.randn(n_sorted, hidden, dtype=torch.float64, requires_grad=True)
+    w = torch.rand(n_sorted, dtype=torch.float64, requires_grad=True)
+    out = MoEWeightedUnpermute.apply(eo, w, sorted_token_idx, inv_map, wire_width)
+    assert out.shape == (recv_n, wire_width)
+    assert torch.count_nonzero(out[:, hidden:]) == 0
+    grad_out = torch.randn(recv_n, wire_width, dtype=torch.float64)
+    out.backward(grad_out)
+    want_out, want_eo, want_w = _weighted_unpermute_and_grads(
+        eo.detach(), w.detach(), sorted_token_idx, inv_map, grad_out[:, :hidden], reference=True
+    )
+    _eq(out.detach()[:, :hidden], want_out, "padded unpermute fwd")
+    _eq(eo.grad, want_eo, "padded unpermute expert grad")
+    _eq(w.grad, want_w, "padded unpermute weight grad")
 
 
 if __name__ == "__main__":
