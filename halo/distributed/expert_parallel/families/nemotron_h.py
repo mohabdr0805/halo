@@ -6,11 +6,11 @@ from collections.abc import Callable
 
 import torch
 import torch.nn as nn
-import torch.nn.functional as F
 from transformers.activations import ReLUSquaredActivation
 
 from halo.distributed.expert_parallel.moe_layer.shared_experts_layer import EPGroupLimitedMoELayerBase
 from halo.kernels.relu2 import Relu2
+from halo.kernels.router_linear import router_linear
 from halo.models.moe.family_specs import NEMOTRON_H
 
 
@@ -63,10 +63,14 @@ class EPNemotronHMoELayer(EPGroupLimitedMoELayerBase):
     def _warm_expert_activation(self, gate_up: torch.Tensor) -> torch.Tensor:
         return self._expert_activation(gate_up)
 
-    def _router_logits(self, flat: torch.Tensor) -> torch.Tensor:
-        """In fp32 from the router's bf16 weight, as ``NemotronHTopkRouter`` computes them."""
+    def _route_hidden_states(self, flat: torch.Tensor, **kwargs) -> tuple[torch.Tensor, torch.Tensor]:
+        """Logits in fp32 from the router's bf16 weight, as ``NemotronHTopkRouter`` computes them. Sigmoid scores
+        gathered at the picks are all that reads them, so their backward reads 6 of 128 rows."""
         with torch.amp.autocast("cuda", enabled=False):
-            return F.linear(flat.float(), self.gate.weight.float())
+            logits, picks = router_linear(flat.float(), self.gate.weight.float())
+        topk_indices, topk_weights = self.route_tokens_to_experts(logits)
+        picks.idx = topk_indices
+        return topk_indices, topk_weights
 
     def _dispatch_compute_combine(
         self, flat: torch.Tensor, experts: torch.Tensor, weights: torch.Tensor, input_dtype: torch.dtype
