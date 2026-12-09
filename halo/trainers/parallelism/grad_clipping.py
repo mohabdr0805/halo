@@ -56,8 +56,7 @@ def local_grad_norm_sq(shards: list[torch.Tensor], *, device) -> torch.Tensor:
 
 
 def bucketed_grad_norm_sq(buckets: dict[str, list[torch.Tensor]], *, device) -> dict[str, torch.Tensor]:
-    """Squared L2 norms per bucket: contiguous bf16/fp32 CUDA shards share one grouped Triton pass (3 buckets at a
-    time), while CPU and any other tensors stay on :func:`local_grad_norm_sq`."""
+    """Squared norm per bucket: the grouped kernel takes what it can, :func:`local_grad_norm_sq` the rest."""
     norm_sq: dict[str, torch.Tensor | None] = {}
     grouped_names: list[str] = []
     grouped_shards: list[list[torch.Tensor]] = []

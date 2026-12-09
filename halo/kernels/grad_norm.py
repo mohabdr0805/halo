@@ -1,5 +1,4 @@
-"""Grouped Triton sum-of-squares kernel over many gradient tensors in up to three reduction buckets, replacing
-PyTorch's 200+ ``torch._foreach_norm`` ``multi_tensor_apply`` launches with two deterministic, atomic-free launches."""
+"""Sum of squares over many gradients in up to three buckets, in two launches and without atomics."""
 
 from __future__ import annotations
 
@@ -10,13 +9,12 @@ import triton
 import triton.language as tl
 
 NUM_BUCKETS = 3
-# 4096 elems/block * 16 blocks/tile = 65536 elems/tile (128 KiB bf16), matching MultiTensorApply's chunk size while
-# letting 1024 persistent CTAs saturate H200/B200/B300 HBM bandwidth in a single launch.
+# 64K elements per tile, as in multi_tensor_apply.
 _BLOCK_SIZE = 4096
 _BLOCKS_PER_TILE = 16
 _TILE_ELEMS = _BLOCK_SIZE * _BLOCKS_PER_TILE
 _MAX_CTAS = 1024
-# Power-of-two table capacity: covers all 378 Nemotron-3.5-Lightning EP8 gradients in one launch (9 halvings).
+# A Lightning EP8 rank has 378 gradients, so one launch holds them all.
 _MAX_TENSORS_PER_LAUNCH = 512
 _NUM_WARPS = 8
 _VEC_BYTES = tl.constexpr(16)
@@ -47,8 +45,7 @@ def _grouped_norm_sq_kernel(
     BLOCKS_PER_TILE: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
 ):
-    """Persistent grid-stride sum of squared elements across up to ``TABLE_SIZE`` tensors tagged into 3 buckets.
-    Writes deterministic ``[num_ctas, 3]`` fp32 partials with no atomics; full aligned blocks use 128-bit loads."""
+    """Each program sums the squares of its tiles per bucket and writes its three partials."""
     VEC: tl.constexpr = _VEC_BYTES // base_ptr.dtype.element_ty.itemsize
     cta = tl.program_id(0)
     acc0 = tl.zeros((), dtype=tl.float32)
@@ -163,15 +160,11 @@ def grouped_bucket_norm_sq(
     *,
     device: torch.device | str,
 ) -> list[torch.Tensor]:
-    """Sum of squared L2 norms for up to 3 buckets in one grouped Triton pass per ``(device, dtype, aligned)`` group.
-
-    Every non-empty tensor must satisfy :func:`can_use_grouped_norm`; callers route excluded tensors through
-    ``torch._foreach_norm``.
-    """
+    """Squared norms of up to 3 buckets. Every tensor must pass :func:`can_use_grouped_norm`."""
     if len(buckets) > NUM_BUCKETS:
         raise ValueError(f"grouped_bucket_norm_sq accepts at most {NUM_BUCKETS} buckets, got {len(buckets)}")
 
-    # Group by (device, dtype, 16-byte aligned) so aligned tensors always take 128-bit loads even beside an odd view.
+    # Aligned tensors keep their 128-bit loads even next to an odd view.
     groups: dict[tuple[torch.device, torch.dtype, bool], list[tuple[torch.Tensor, int]]] = {}
     for slot, shards in enumerate(buckets):
         for tensor in shards:
@@ -193,5 +186,5 @@ def grouped_bucket_norm_sq(
 
     if totals is None:
         return [torch.zeros((), device=device, dtype=torch.float32) for _ in buckets]
-    # Distinct 0-dim storages: callers pass each bucket into in-place dist.all_reduce.
+    # Callers all_reduce each bucket in place, so each gets its own storage.
     return [totals[slot].clone() for slot in range(len(buckets))]
