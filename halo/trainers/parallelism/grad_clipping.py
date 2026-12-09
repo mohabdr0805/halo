@@ -13,6 +13,7 @@ from torch.distributed.tensor import DTensor
 
 from halo.distributed.mesh import MeshDim, dp_group, mesh_dim_names, tp_group
 from halo.hardware import current_device
+from halo.kernels.grad_norm import NUM_BUCKETS, can_use_grouped_norm, grouped_bucket_norm_sq
 from halo.trainers.parallelism.ep_layers import require_ep_config
 
 
@@ -52,6 +53,34 @@ def local_grad_norm_sq(shards: list[torch.Tensor], *, device) -> torch.Tensor:
         return torch.zeros((), device=device, dtype=torch.float32)
     norms = torch._foreach_norm(shards, dtype=torch.float32)
     return torch.linalg.vector_norm(torch.stack(norms)).pow(2).to(device)
+
+
+def bucketed_grad_norm_sq(buckets: dict[str, list[torch.Tensor]], *, device) -> dict[str, torch.Tensor]:
+    """Squared L2 norms per bucket: contiguous bf16/fp32 CUDA shards share one grouped Triton pass (3 buckets at a
+    time), while CPU and any other tensors stay on :func:`local_grad_norm_sq`."""
+    norm_sq: dict[str, torch.Tensor | None] = {}
+    grouped_names: list[str] = []
+    grouped_shards: list[list[torch.Tensor]] = []
+    for name, shards in buckets.items():
+        fast: list[torch.Tensor] = []
+        fallback: list[torch.Tensor] = []
+        for tensor in shards:
+            (fast if can_use_grouped_norm(tensor) else fallback).append(tensor)
+        norm_sq[name] = local_grad_norm_sq(fallback, device=device) if fallback else None
+        if fast:
+            grouped_names.append(name)
+            grouped_shards.append(fast)
+
+    for start in range(0, len(grouped_names), NUM_BUCKETS):
+        names = grouped_names[start : start + NUM_BUCKETS]
+        totals = grouped_bucket_norm_sq(grouped_shards[start : start + NUM_BUCKETS], device=device)
+        for name, total in zip(names, totals, strict=True):
+            norm_sq[name] = total if norm_sq[name] is None else norm_sq[name] + total
+
+    return {
+        name: torch.zeros((), device=device, dtype=torch.float32) if value is None else value
+        for name, value in norm_sq.items()
+    }
 
 
 def clip_coefficient(max_norm: float | torch.Tensor, total_norm: torch.Tensor) -> torch.Tensor:
@@ -164,10 +193,7 @@ class GradientClippingMixin:
         """COLLECTIVE. Each bucket reduces over the group that tiles its shards once. Every reduce is gated on config,
         never on which grads exist; under PP each is stage-scoped and the chain sum adds the disjoint stages."""
         device = current_device()
-        norm_sq = {
-            name: local_grad_norm_sq(shards, device=device)
-            for name, shards in self._bucket_grad_shards(params).items()
-        }
+        norm_sq = bucketed_grad_norm_sq(self._bucket_grad_shards(params), device=device)
         total_norm_sq = norm_sq["other"]
         if self._device_mesh is not None:
             total_norm_sq = total_norm_sq + self._reduce_shard_norm_buckets(
