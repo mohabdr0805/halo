@@ -83,6 +83,8 @@ def pp_clip_grad_norm(parameters, max_norm, norm_type=2) -> torch.Tensor:
 
 
 class GradientClippingMixin:
+    _deferred_expert_divisor: tuple | None = None
+
     def _install_ep_clip(self) -> None:
         """A model without EP layers here skipped EP patching and its experts would drift apart silently, so it raises
         at install, as does a missing EP config."""
@@ -191,6 +193,11 @@ class GradientClippingMixin:
         ep_cfg = self._ep_config
         if ep_cfg is not None:
             expert_norm_sq = norm_sq["expert"]
+            if self._deferred_expert_divisor is not None:
+                marker_state, marker_step, divisor = self._deferred_expert_divisor
+                if marker_state is self.state and marker_step == self.state.global_step:
+                    # Scale before all_reduce so cross-rank sums keep the same overflow ceiling as in-place div_.
+                    expert_norm_sq = expert_norm_sq / (divisor * divisor)
             if ep_cfg.expert_tp_size > 1 and ep_cfg.expert_tp_group is not None:
                 dist.all_reduce(expert_norm_sq, op=dist.ReduceOp.SUM, group=ep_cfg.expert_tp_group)
             if ep_cfg.dispatch_ep_group is not None:

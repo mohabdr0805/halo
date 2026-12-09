@@ -420,6 +420,7 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
         require_param_names(self.param_groups, type(self).__name__)
         self._use_triton = use_triton
         self._grad_scale: Tensor | None = None
+        self._deferred_grad_div: tuple[set[int], int] | None = None
 
     def defer_grad_scale(self, scale: Tensor) -> None:
         """Multiply every gradient by ``scale`` (a device fp32 scalar) once, inside the next :meth:`step`. Each is
@@ -427,9 +428,17 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
         bit for bit and bf16 rounding absorbs the coefficient's last-bit run-to-run noise as the in-place clip does."""
         self._grad_scale = scale.detach().to(dtype=torch.float32).reshape(())
 
+    def defer_grad_divide(self, param_ids: set[int], divisor: int) -> None:
+        """Divide the listed parameters' gradients by power-of-two ``divisor`` once, inside the next :meth:`step`,
+        folding ``1 / divisor`` into the deferred scale so normal bf16/fp32 gradients match ``div_`` bit for bit."""
+        if divisor <= 1 or divisor & (divisor - 1):
+            raise ValueError(f"defer_grad_divide requires a power-of-two divisor > 1, got {divisor}")
+        self._deferred_grad_div = (param_ids, divisor)
+
     def zero_grad(self, set_to_none: bool = True) -> None:
-        # A scale deferred for gradients that are being discarded must not reach the next step's.
+        # Scales deferred for gradients that are being discarded must not reach the next step's.
         self._grad_scale = None
+        self._deferred_grad_div = None
         super().zero_grad(set_to_none=set_to_none)
 
     @torch.no_grad()
@@ -440,10 +449,27 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
                 loss = closure()
 
         grad_scale, self._grad_scale = self._grad_scale, None
+        deferred_div, self._deferred_grad_div = self._deferred_grad_div, None
+        div_ids, div_factor = deferred_div if deferred_div is not None else ((), 1)
+        div_scales: dict[torch.device, Tensor] = {}
+
+        def scale_for(device: torch.device, divided: bool) -> Tensor | None:
+            if not divided:
+                return grad_scale
+            if device not in div_scales:
+                div_scales[device] = (
+                    grad_scale / div_factor
+                    if grad_scale is not None
+                    else torch.tensor(1.0 / div_factor, device=device, dtype=torch.float32)
+                )
+            return div_scales[device]
+
         skip = self._take_step_skip(self.param_groups)
         # A full launch goes out at once, so the GPU starts on it while the host builds the rest.
         pending: dict[tuple, list[_FusedUpdate]] = defaultdict(list)
         fused_params = []
+        # The divided tensors launch apart, so their launch goes out once the last of them is built, not at the end.
+        divided_left = len(div_ids)
         for group in self.param_groups:
             # They carry the group's hyperparameters, so they live per group (and dtype).
             flagged_operands: dict[torch.dtype, tuple[Tensor, ...]] = {}
@@ -458,17 +484,21 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
                 if p.grad is None:
                     continue
 
+                divided = id(p) in div_ids
+                divided_left -= divided
                 if p.dtype == torch.bfloat16 and self._use_triton and p.is_cuda:
                     fused_params.append(p)
                     update = _fused_update(p, name, state, group)
                     if not update.tensors[0].numel():
                         continue
-                    launch = pending[update.group_key]
+                    launch = pending[(update.group_key, divided)]
                     launch.append(update)
-                    if len(launch) == _tensors_per_launch(update.tensors[0].device):
-                        _fused_adam_bf16_step(launch, grad_scale, skip)
+                    device = update.tensors[0].device
+                    if len(launch) == _tensors_per_launch(device) or (divided and not divided_left):
+                        _fused_adam_bf16_step(launch, scale_for(device, divided), skip)
                         launch.clear()
                     continue
+                p_scale = scale_for(to_local(p).device, divided)
                 beta1, beta2, step_size, bc2_sqrt, eps, wd_factor = _step_hparams(group, state["step"])
                 if p.dtype == torch.bfloat16:
                     _eager_adam_bf16_step(
@@ -483,7 +513,7 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
                         beta1,
                         beta2,
                         sr_seed_pair(_SR_KEY, state["step"], sr_param_index(name)),
-                        grad_scale,
+                        p_scale,
                         skip,
                     )
                     continue
@@ -493,7 +523,7 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
                 p_data = to_local(p).detach()
                 exp_avg = to_local(state["exp_avg"])
                 exp_avg_sq = to_local(state["exp_avg_sq"])
-                grad_fp32 = _scaled_grad(to_local(p.grad), grad_scale).float()
+                grad_fp32 = _scaled_grad(to_local(p.grad), p_scale).float()
                 ea_decay, easq_decay, p_decay, denom_eps = beta1, beta2, wd_factor, eps
                 if skip is not None:
                     if p_data.dtype not in flagged_operands:
@@ -510,9 +540,9 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
                 denom = (exp_avg_sq.sqrt() / bc2_sqrt).add_(denom_eps)
                 p_data.addcdiv_(exp_avg, denom, value=-step_size)
 
-        for launch in pending.values():
+        for (_, divided), launch in pending.items():
             if launch:
-                _fused_adam_bf16_step(launch, grad_scale, skip)
+                _fused_adam_bf16_step(launch, scale_for(launch[0].tensors[0].device, divided), skip)
         if fused_params:
             torch.autograd.graph.increment_version(fused_params)
         return loss

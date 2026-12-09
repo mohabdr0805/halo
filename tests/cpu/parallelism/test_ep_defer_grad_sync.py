@@ -355,6 +355,7 @@ def test_each_run_sweeps_its_own_first_step():
             expert_tp_size=1,
             fp32_grad_reduce=False,
         ),
+        optimizer=None,
         state=SimpleNamespace(global_step=0),
         _get_sharded_expert_param_ids=lambda: {id(expert)},
         _get_ep_param_ids=lambda: {id(expert)},

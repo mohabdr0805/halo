@@ -7,6 +7,7 @@ from collections.abc import Callable
 import torch
 import torch.distributed as dist
 import torch.nn as nn
+from accelerate.optimizer import AcceleratedOptimizer
 from torch.distributed.tensor import DTensor
 
 from halo.distributed.fsdp import (
@@ -18,6 +19,7 @@ from halo.distributed.fsdp import (
 from halo.distributed.grad_reduce import agree_grad_presence, reduce_grads_bucketed
 from halo.distributed.mesh import MeshDim, mesh_dim_names, tp_group
 from halo.distributed.tensor_parallel.plain_params import hand_sliced_suffixes, per_head_norm_param_names
+from halo.optimizers.adamw_bf16 import AdamWBF16
 from halo.runtime.ranks import is_global_main_process
 from halo.trainers.parallelism.ep_layers import require_ep_config
 from halo.trainers.parallelism.grad_clipping import is_clipping_enabled
@@ -58,9 +60,20 @@ def claim_optimizer_step(trainer, marker_attr: str) -> bool:
     return True
 
 
+def _expert_divide_deferring_optimizer(optimizer, expert_params: list[nn.Parameter]) -> AdamWBF16 | None:
+    """``AdamWBF16`` when it steps every expert parameter that carries a gradient on this rank."""
+    if isinstance(optimizer, AcceleratedOptimizer):
+        optimizer = optimizer.optimizer
+    if not isinstance(optimizer, AdamWBF16):
+        return None
+    stepped = {id(p) for group in optimizer.param_groups for p in group["params"]}
+    return optimizer if all(id(p) in stepped for p in expert_params if p.grad is not None) else None
+
+
 class GradientSyncMixin:
     # Set by the mode ladder over a quantized base: FSDP2 cannot shard it, so the trainer's own sweep is the sync.
     _qlora_grad_sync: bool = False
+    _deferred_expert_divisor: tuple | None = None
 
     def _install_grad_accum_window(self) -> None:
         """Cache the FSDP2 modules :meth:`_set_window_end` toggles: empty unless ``fsdp_reshard_after_backward=False``
@@ -177,9 +190,22 @@ class GradientSyncMixin:
 
         if not ep_cfg.sweep_reduces_across_replicas:
             # One EP group, its router averaged by the in-backward hook: the combine already summed every rank's
-            # tokens, so the experts take only the divide, with no collective. Per-tensor div_, whose CUDA kernel
-            # multiplies by the reciprocal unlike _foreach_div_'s true divide, is the rounding single-group expert
-            # grads train with.
+            # tokens, so the experts take only the divide, with no collective. For a power-of-two divisor on
+            # AdamWBF16, fold 1/divisor into the step's deferred scale (exact in bf16/fp32 outside subnormals) and
+            # divide the expert bucket's squared norm by divisor^2 instead of rewriting every expert gradient.
+            if (
+                expert_divisor > 1
+                and not (expert_divisor & (expert_divisor - 1))
+                and (deferred := _expert_divide_deferring_optimizer(self.optimizer, expert_params)) is not None
+            ):
+                expert_grad_ids = {id(p) for p in expert_params if p.grad is not None}
+                # Empty on a zero-token rank: nothing to divide in step(), and 0 / d^2 stays 0 in the norm.
+                if expert_grad_ids:
+                    deferred.defer_grad_divide(expert_grad_ids, expert_divisor)
+                self._deferred_expert_divisor = (self.state, self.state.global_step, expert_divisor)
+                return
+            # Per-tensor div_, whose CUDA kernel multiplies by the reciprocal unlike _foreach_div_'s true divide,
+            # is the rounding single-group expert grads train with.
             for grad in (param.grad for param in expert_params if param.grad is not None):
                 grad.div_(expert_divisor)
             return

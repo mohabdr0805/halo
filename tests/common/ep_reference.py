@@ -112,6 +112,7 @@ def sweep_ep_grads(model: torch.nn.Module) -> None:
     ep_ids = {id(p) for layer in layers for p in layer.parameters()}
     host = SimpleNamespace(
         _ep_config=layers[0].ep_config,
+        optimizer=None,
         state=SimpleNamespace(global_step=0),
         _get_sharded_expert_param_ids=lambda: expert_ids,
         _get_ep_param_ids=lambda: ep_ids,

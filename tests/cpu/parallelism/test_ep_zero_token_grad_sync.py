@@ -100,6 +100,7 @@ def _single_group_sweep(expert_grad: torch.Tensor | None) -> nn.Parameter:
             expert_tp_size=2,
             fp32_grad_reduce=False,
         ),
+        optimizer=None,
         state=SimpleNamespace(global_step=0),
         _get_sharded_expert_param_ids=lambda: {id(expert)},
         _get_ep_param_ids=lambda: {id(expert)},

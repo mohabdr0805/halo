@@ -299,6 +299,7 @@ class DistributedTrainerMixin(
 
         self.cp_config = None
         self._ep_config = None
+        self._deferred_expert_divisor: tuple | None = None
         self._device_mesh = None
         self._fsdp_wrapped = False
         self._param_id_caches = {}
