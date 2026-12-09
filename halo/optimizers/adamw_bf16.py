@@ -66,6 +66,8 @@ _BLOCKS_PER_PROGRAM = 16
 # 64K registers over 2,048 threads, a lone tensor's launch's count. Uncapped, the per-tensor scalars a program holds
 # across its blocks take 48, and an SM fits 5 programs instead of 8.
 _ADAM_MAX_REGISTERS = 32
+# On Hopper that cap spills inside the block loop, which costs more than the three extra programs per SM gain.
+_ADAM_MAX_REGISTERS_BY_CAPABILITY = {(9, 0): 48}
 # Triton's launcher specializes an integer argument as divisible when it is a multiple of this, and a pointer
 # argument when its address is.
 _DIVISIBILITY = tl.constexpr(16)
@@ -317,9 +319,16 @@ def _launch_fused(
         BLOCKS_PER_PROGRAM=_BLOCKS_PER_PROGRAM,
         BLOCK_SIZE=SR_BLOCK_SIZE,
         num_warps=_ADAM_NUM_WARPS,
-        maxnreg=_ADAM_MAX_REGISTERS,
+        maxnreg=_adam_max_registers(p.device),
         **_specialization(update.divisible for update in updates),
     )
+
+
+@functools.cache
+def _adam_max_registers(device: torch.device) -> int:
+    if device.type != "cuda":  # TRITON_INTERPRET=1 steps CPU tensors
+        return _ADAM_MAX_REGISTERS
+    return _ADAM_MAX_REGISTERS_BY_CAPABILITY.get(torch.cuda.get_device_capability(device), _ADAM_MAX_REGISTERS)
 
 
 @functools.cache
