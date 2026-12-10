@@ -42,7 +42,7 @@ The losses match the base's on every point, and at the largest batches the head 
 python scripts/benchmarks/reference/compare.py measure nemotron-3.5-lightning-sft-ep8 --point 8192x1
 ```
 
-8 H200 on one node, measured on H200. About 2 minutes with warm kernel caches, more for a first launch in a fresh container, which compiles its kernels.
+8 H200 on one node, measured on H200. About 2 minutes with the model and data already on disk and warm kernel caches. I didn't time it from an empty scratch root and HF cache.
 
 ## What it builds on
 
