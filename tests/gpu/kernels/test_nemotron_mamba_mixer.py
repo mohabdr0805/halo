@@ -317,9 +317,12 @@ def test_the_intra_kernel_steps_over_a_one_chunk_batch(device: torch.device) -> 
 def test_the_edge_kernels_equal_the_eager_ends(device: torch.device) -> None:
     """The scan's input, its output and their gradients against the eager fp32 ops they replace, on a bf16 slice read
     through its stride, the output's ``D * hidden`` added by the inter-chunk read-out: bit for bit, but for the order of
-    the sum over a head in dt's gradient."""
+    the sum over a head in dt's gradient. At the config's mixer shape, through the per-head read-out and, where the
+    group projection fits, through the joint one."""
     generator = torch.Generator(device=device).manual_seed(_SEED)
-    heads, head_dim, tokens, chunk, groups, state = 64, 64, 1024, 128, 8, 128
+    heads, head_dim = _config["mamba_num_heads"], _config["mamba_head_dim"]
+    groups, state, chunk = _config["n_groups"], _config["ssm_state_size"], _config["chunk_size"]
+    tokens = 8 * chunk
     wide = torch.randn(1, tokens, heads * head_dim + 96, generator=generator, device=device, dtype=torch.bfloat16)
     hidden = wide[..., : heads * head_dim].view(1, tokens, heads, head_dim).requires_grad_(True)
     dt = torch.rand(1, tokens, heads, generator=generator, device=device).requires_grad_(True)
@@ -330,31 +333,39 @@ def test_the_edge_kernels_equal_the_eager_ends(device: torch.device) -> None:
     y_diag = torch.randn(*chunks, heads, head_dim, generator=generator, device=device)
     acum = ssd_intra.cumulative_decay(a)
     cotangents = [torch.randn(1, tokens, heads, head_dim, generator=generator, device=device) for _ in range(2)]
+    layouts = {"per head": (B, C, y_diag, None)}
+    if nemotron_h._joint_scan_fits(y_diag, groups):
+        Bg, Cg = (t.transpose(2, 3).contiguous() for t in (B, C))
+        layouts["joint"] = (Bg, Cg, None, torch.matmul(Cg, Bg.transpose(-1, -2)))
+    log(f"  {heads} heads in {groups} groups, read-outs: {', '.join(layouts)}")
 
-    def scan(scan_input, skip=None):
-        y, _ = ssd_inter.ssd_inter(scan_input.view(*chunks, heads, head_dim), a, acum, B, C, y_diag, None, skip)
-        return y.view(scan_input.shape)
+    for layout, (B_, C_, diag, gram) in layouts.items():
 
-    def eager():
-        hidden32 = hidden.float()
-        scan_input = hidden32 * dt[..., None]
-        return scan_input, scan(scan_input) + D[..., None] * hidden32
+        def scan(scan_input, skip=None):
+            view = scan_input.view(*chunks, heads, head_dim)
+            y, _ = ssd_inter.ssd_inter(view, a, acum, B_, C_, diag, None, skip, gram)
+            return y.view(scan_input.shape)
 
-    def kernels():
-        scan_input, residual = ssd_edges.scan_in(hidden, dt, D)
-        return scan_input, scan(scan_input, (residual, hidden, D))
+        def eager():
+            hidden32 = hidden.float()
+            scan_input = hidden32 * dt[..., None]
+            return scan_input, scan(scan_input) + D[..., None] * hidden32
 
-    results = []
-    for function in (eager, kernels):
-        scan_input, output = function()
-        loss = (scan_input * cotangents[0]).sum() + (output * cotangents[1]).sum()
-        results.append((scan_input, output, *torch.autograd.grad(loss, (hidden, dt, D))))
-    names = ("scan input", "output", "hidden grad", "dt grad", "D grad")
-    for name, reference, ours in zip(names, *results, strict=True):
-        error, same = fro_rel_err(ours.float(), reference.float()), torch.equal(ours, reference)
-        log(f"  {name}: {error:.2e} from eager, bit for bit {same}")
-        assert ours.dtype == reference.dtype and ours.shape == reference.shape, name
-        assert same or name in ("dt grad", "D grad") and error <= _FP32_NORM, name
+        def kernels():
+            scan_input, residual = ssd_edges.scan_in(hidden, dt, D)
+            return scan_input, scan(scan_input, (residual, hidden, D))
+
+        results = []
+        for function in (eager, kernels):
+            scan_input, output = function()
+            loss = (scan_input * cotangents[0]).sum() + (output * cotangents[1]).sum()
+            results.append((scan_input, output, *torch.autograd.grad(loss, (hidden, dt, D))))
+        names = ("scan input", "output", "hidden grad", "dt grad", "D grad")
+        for name, reference, ours in zip(names, *results, strict=True):
+            error, same = fro_rel_err(ours.float(), reference.float()), torch.equal(ours, reference)
+            log(f"  {layout}, {name}: {error:.2e} from eager, bit for bit {same}")
+            assert ours.dtype == reference.dtype and ours.shape == reference.shape, (layout, name)
+            assert same or name in ("dt grad", "D grad") and error <= _FP32_NORM, (layout, name)
 
 
 def test_a_loss_on_one_document_reaches_no_other(device: torch.device) -> None:

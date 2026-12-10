@@ -124,8 +124,10 @@ Lightning's head). A caller that passes `chunk_mem_const` keeps its own value.
 The fused loss also projects every position onto the vocabulary, forward and twice backward, and a position with an
 ignored label (a prompt's, under `train_on_completions_only`) only adds zeros. So Halo runs it over the trained
 positions, with a budget that cuts them into chunks as long as the whole row's. With 23% of the labels ignored the
-loss takes 23.4 ms against 28.1 ms at 8,192 tokens and 136.7 ms against 172.5 ms at 49,152 (same head), for
-135 MiB more transient memory at 49,152 tokens. A row with no ignored label runs as before.
+loss takes 23.4 ms against 28.1 ms at 8,192 tokens and 136.7 ms against 172.5 ms at 49,152 (same head). The trained
+rows' hidden states are copied once, about 190 MiB at 49,152 tokens with 23% ignored. A row with no ignored label
+keeps its states and its budget, after one comparison of its labels and a count read back from the device. A
+per-position loss (`reduction="none"`) and labels that are not cut like the kept states run as before.
 
 ### Fused loss under a multimodal wrapper
 

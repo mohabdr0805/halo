@@ -271,7 +271,8 @@ What an EP run has to plan around:
 - **Dtype contract** (`halo/distributed/expert_parallel/deepep/dispatcher.py`): `topk_weights` must be FP32
   contiguous; token tensors keep their dtype across dispatch/combine. The wire zero-pads the feature
   dimension to a multiple of 256 and slices it back symmetrically (GPT-OSS pads its hidden size 2880
-  to 3072), so gradients are exact.
+  to 3072), so gradients are exact. Under grouped GEMM the experts' receive and its gradient keep the
+  wire width, with a zero tail ([DeepEP](../infrastructure/deepep.md#hidden-padding-hidden--256)).
 - **`ep_buffer_backend: legacy`** selects the V1 CUDA-IPC `deep_ep.Buffer`: numerically identical,
   intranode only. It is rejected at config time for a cross-node group, a dispatch width above 8
   NVLink peers or above `gpus_per_node`, or a rank count DeepEP ships no tuned `Config` for.
@@ -293,6 +294,8 @@ Hybrid sync, with one EP group:
   trainer's post-backward sweep (`_run_deferred_grad_sweep`, from the clip or, with clipping off,
   the optimizer's step pre-hook), never on a hook: a reentrant recompute re-enters the backward once
   per segment, and a divide repeated per firing would leave the earlier segments divided K times.
+  With one EP group, a power-of-two divisor and AdamWBF16, the divide moves into the optimizer's step
+  ([`defer_grad_divide`](../optimization/bf16-optimizer.md#clipping-and-skipping-inside-the-step)).
   The sweep divides every accumulated expert gradient, so a bank that idles in the sync microbatch
   after accumulating earlier still gets it; a bank with no accumulated gradient keeps `grad=None` and the
   optimizer skips it (`EPConfig.runs_post_backward_sweep`, off only without peers or under
@@ -318,7 +321,9 @@ each forward.
 
 **Gradient clipping** is custom because experts are distributed
 (`_compute_global_grad_norm`, `halo/trainers/parallelism/grad_clipping.py`). Each rank takes its local
-squared expert gradient norm; the TP shard norms are batch-`all_reduce(SUM)`ed via `._local_tensor`;
+squared expert gradient norm (divided by `divisor²` when the divide is deferred, and summed for every CUDA bf16 or
+fp32 gradient by one grouped kernel, `halo/kernels/grad_norm.py`, which is deterministic but sums in another order
+than `torch._foreach_norm`); the TP shard norms are batch-`all_reduce(SUM)`ed via `._local_tensor`;
 the expert norms are `all_reduce(SUM)`ed over the expert-TP group, then over the dispatch group; the
 total is `sqrt(expert² + non_expert² + tp_shard²)`. Replicas
 across EP groups need no reduce: the clip runs the deferred sweep first, which leaves them identical.

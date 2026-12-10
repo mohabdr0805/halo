@@ -270,7 +270,8 @@ class DeepEPBackend(ABC):
 
 class _ElasticBackend(DeepEPBackend):
     """DeepEP V2 ``ElasticBuffer``, the default: grow-only sizing, hidden zero-padded to a multiple of
-    256 on the wire and sliced back before results re-enter autograd."""
+    256 on the wire. Results are sliced back before they re-enter autograd, except the experts' receive and its
+    gradient under grouped GEMM, which keep the wire width (``wire_hidden``)."""
 
     _arena: _ElasticArena | None
 
@@ -412,8 +413,8 @@ class _ElasticBackend(DeepEPBackend):
         """Zero-pad the feature dim to the wire width in one pass; contiguous wire-width tensors pass through."""
         if not self._needs_pad:
             return t
-        if t.shape[-1] == self._padded_hidden and t.is_contiguous():
-            return t
+        if t.shape[-1] == self._padded_hidden:
+            return t.contiguous()
         if self._keep_padded_recv and t.is_cuda and t.ndim == 2:
             return pad_rows(t, self._padded_hidden)
         hidden = self._d.hidden_dim

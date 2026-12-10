@@ -221,7 +221,8 @@ class GradientClippingMixin:
             if self._deferred_expert_divisor is not None:
                 marker_state, marker_step, divisor = self._deferred_expert_divisor
                 if marker_state is self.state and marker_step == self.state.global_step:
-                    # Scale before all_reduce so cross-rank sums keep the same overflow ceiling as in-place div_.
+                    # Scaled before the all_reduce, so the sum across ranks overflows no sooner than in-place div_'s.
+                    # The local sum squares the undivided gradients, so it overflows divisor times sooner.
                     expert_norm_sq = expert_norm_sq / (divisor * divisor)
             if ep_cfg.expert_tp_size > 1 and ep_cfg.expert_tp_group is not None:
                 dist.all_reduce(expert_norm_sq, op=dist.ReduceOp.SUM, group=ep_cfg.expert_tp_group)

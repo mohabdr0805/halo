@@ -377,6 +377,10 @@ class EPExpertComputeMixin:
 
         counts = self._require_recv_counts(recv_counts) if self.ep_size > 1 else None
         output = torch.zeros(tokens.shape, device=tokens.device, dtype=output_dtype)
+        # A receive kept at the padded wire width (grouped elastic EP) reaches here when a layer runs the loop anyway:
+        # the experts read the real hidden, and the padding columns stay zero.
+        hidden = self.hidden_dim
+        real, out = (tokens, output) if tokens.shape[-1] == hidden else (tokens[:, :hidden], output[:, :hidden])
 
         with torch.amp.autocast("cuda", dtype=output_dtype, enabled=self.fp32_experts):
             for local_idx in range(self.experts_per_rank):
@@ -391,9 +395,9 @@ class EPExpertComputeMixin:
                 if token_idx.numel() == 0:
                     continue
                 expert_weights = weights[token_idx, top_k_pos]
-                out = self._expert_forward(local_idx, tokens.index_select(0, token_idx))
-                expert_output = out.to(output_dtype) * expert_weights.unsqueeze(-1).to(output_dtype)
-                output.index_add_(0, token_idx, expert_output)
+                expert_out = self._expert_forward(local_idx, real.index_select(0, token_idx))
+                expert_output = expert_out.to(output_dtype) * expert_weights.unsqueeze(-1).to(output_dtype)
+                out.index_add_(0, token_idx, expert_output)
 
         return output
 

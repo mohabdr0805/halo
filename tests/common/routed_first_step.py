@@ -98,15 +98,23 @@ def gather_routed_grads(model: torch.nn.Module, routed: RoutedStep) -> None:
 
 
 class _RoutedGradRecorder(TrainerCallback):
-    """Gathers the routed gradients at the first optimizer step, after the clip seam's EP sync."""
+    """Gathers the routed gradients at the first optimizer step, after the clip seam's EP sync. A divide the sweep left
+    to the optimizer's step (``defer_grad_divide``) is applied here, as the step applies it."""
 
-    def __init__(self, model: torch.nn.Module, routed: RoutedStep):
-        self._model = model
+    def __init__(self, trainer, routed: RoutedStep):
+        self._trainer = trainer
+        self._model = trainer.model
         self._routed = routed
 
     def on_pre_optimizer_step(self, args, state, control, **kwargs):
-        if state.global_step == 0:
-            gather_routed_grads(self._model, self._routed)
+        if state.global_step != 0:
+            return
+        gather_routed_grads(self._model, self._routed)
+        marker = getattr(self._trainer, "_deferred_expert_divisor", None)
+        if marker is not None and marker[0] is state and marker[1] == state.global_step:
+            for banks in self._routed.expert_grads.values():
+                for key, bank in banks.items():
+                    banks[key] = bank / marker[2]
 
 
 def record_routed_first_step(trainer) -> RoutedStep:
@@ -126,7 +134,7 @@ def record_routed_first_step(trainer) -> RoutedStep:
             return compute_loss(model, inputs, *args, **kwargs)
 
     trainer.compute_loss = recording_compute_loss
-    trainer.add_callback(_RoutedGradRecorder(trainer.model, routed))
+    trainer.add_callback(_RoutedGradRecorder(trainer, routed))
     return routed
 
 

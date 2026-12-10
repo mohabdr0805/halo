@@ -126,8 +126,10 @@ class _CudaParameter(nn.Parameter):
 @pytest.fixture
 def capability(monkeypatch):
     _tensors_per_launch.cache_clear()
+    adamw_bf16._adam_max_registers.cache_clear()
     yield lambda major_minor: monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device: major_minor)
     _tensors_per_launch.cache_clear()
+    adamw_bf16._adam_max_registers.cache_clear()
 
 
 def _compiled_asm(
@@ -347,6 +349,13 @@ def test_only_sm90_sm100_and_sm103_launch_many_tensors_at_once(capability, major
     capability(major_minor)
     expected = _MAX_TENSORS_PER_LAUNCH if major_minor in {(9, 0), (10, 0), (10, 3)} else 1
     assert _tensors_per_launch(torch.device("cuda", 0)) == expected
+
+
+@pytest.mark.parametrize(("major_minor", "registers"), [((9, 0), 48), ((10, 0), 32), ((10, 3), 32), ((11, 0), 32)])
+def test_the_register_cap_is_48_on_hopper_alone(capability, major_minor, registers):
+    capability(major_minor)
+    assert adamw_bf16._adam_max_registers(torch.device("cuda", 0)) == registers
+    assert adamw_bf16._adam_max_registers(torch.device("cpu")) == 32
 
 
 @pytest.mark.parametrize(

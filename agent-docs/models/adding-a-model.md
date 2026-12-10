@@ -130,8 +130,8 @@ The forward's seams, each overridden only where the family differs:
 
 | Hook | Default | Overridden by |
 |---|---|---|
-| `_route_hidden_states(flat, **kwargs)` | `route_tokens_to_experts` over `_router_logits` | a router that selects itself: Qwen3, Qwen3.5/3.6, Bailing, DeepSeek-V4 |
-| `_router_logits(flat)` | the gate's logits | a router whose forward also selects: LFM-2; Nemotron-H, Inkling 2 (fp32); Muse Spark (fp32, times `output_multiplier`) |
+| `_route_hidden_states(flat, **kwargs)` | `route_tokens_to_experts` over `_router_logits` | a router that selects itself: Qwen3, Qwen3.5/3.6, Bailing, DeepSeek-V4; Nemotron-H (fp32 logits through `router_linear`, whose backward reads the picked rows) |
+| `_router_logits(flat)` | the gate's logits | a router whose forward also selects: LFM-2; Inkling 2 (fp32); Muse Spark (fp32, times `output_multiplier`) |
 | `_gate_weights_at(logits, indices)` | required where routing replay or `_biased_route` runs | Qwen3, Qwen3.5/3.6, Qwen3-Next, Bailing, GPT-OSS and Cohere2 MoE, with the router's own arithmetic |
 | `_routing_scores(logits)` | sigmoid, on the group-limited base | Mistral4 (softmax) |
 | `_shared_expert_output(hidden)` | the shared expert | Qwen3.5/3.6 (sigmoid gate) |

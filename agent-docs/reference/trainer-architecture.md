@@ -361,7 +361,10 @@ The EP clip refuses to install on a model with no EP layers.
 The TP clip, and the EP clip under any other optimizer, scale every local gradient by it
 in place (`scale_shards_to_max_norm_`). Under EP with AdamWBF16 stepping exactly the clipped parameters
 that hold gradients, the EP clip hands the coefficient to the optimizer instead (`defer_grad_scale`),
-which multiplies it into each gradient inside its fused step; the gradients stay unscaled until then.
+which multiplies it into each gradient inside its fused step; the gradients stay unscaled until then. With one EP
+group and a power-of-two divisor the expert divide goes there too (`defer_grad_divide`), and the expert norm is
+divided by `divisor²`. The local squared norms of CUDA bf16 and fp32 gradients come from one grouped kernel
+(`bucketed_grad_norm_sq`).
 
 ## Optimizer construction
 

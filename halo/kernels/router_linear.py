@@ -50,7 +50,10 @@ def _picked_dx(g: torch.Tensor, w: torch.Tensor, idx: torch.Tensor | None) -> to
         idx is not None
         and g.is_cuda
         and tokens > 0
+        and idx.dim() == 2
         and idx.shape[0] == tokens
+        and idx.device == g.device
+        and experts > 0
         and experts & (experts - 1) == 0
         and g.dtype == w.dtype == torch.float32
     )
@@ -85,6 +88,9 @@ def router_linear(x: torch.Tensor, w: torch.Tensor) -> tuple[torch.Tensor, Route
     reads the logits, the other entries of their gradient are zero and ``dx`` skips their rows of ``w``; ``dw`` is
     torch's."""
     picks = RouterPicks()
-    if not (x.is_cuda and fused_glu_enabled()) or x.shape[0] < _MIN_TOKENS:
+    # Under autocast the logits and their gradient leave the weights' dtype, which the backward's products assume.
+    if not (x.is_cuda and x.dim() == 2 and fused_glu_enabled()) or x.shape[0] < _MIN_TOKENS:
+        return F.linear(x, w), picks
+    if torch.is_autocast_enabled("cuda"):
         return F.linear(x, w), picks
     return _RouterLinear.apply(x, w, picks), picks

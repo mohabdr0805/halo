@@ -331,7 +331,7 @@ def _patch_mamba_mixer() -> None:
 def _patch_gated_norm() -> None:
     """The mixer's gated norm in one Triton pass forward and one backward: eager runs eight fp32 ops over the
     ``[tokens, intermediate]`` output of the scan per Mamba layer, and runs them again under recompute. Off CUDA,
-    ungated, in fp64 or with a gate of another shape, upstream's."""
+    ungated, with an fp64 input, gate or weight, or with a gate of another shape, upstream's."""
     norm_cls = nemotron_modeling.NemotronHRMSNormGated
     original_forward = norm_cls.forward
 
@@ -341,6 +341,8 @@ def _patch_gated_norm() -> None:
             gate is None
             or not hidden_states.is_cuda
             or hidden_states.dtype not in _KERNEL_DTYPES
+            or gate.dtype not in _KERNEL_DTYPES
+            or self.weight.dtype not in _KERNEL_DTYPES
             or gate.shape != hidden_states.shape
         ):
             return original_forward(self, hidden_states, gate)

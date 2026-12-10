@@ -152,17 +152,17 @@ def test_a_row_with_no_ignored_label_keeps_every_position(shifted):
     hidden = torch.randn(2, 8, 4)
     labels = torch.arange(16).reshape(2, 8)
     given = (None, labels) if shifted else (labels, None)
-    states, _, _ = cross_entropy._trained_positions(hidden, *given, ignored)
+    states, _ = cross_entropy._trained_positions(hidden, *given, ignored)
     assert states is hidden
     labels[0, 3] = ignored
-    states, _, kept = cross_entropy._trained_positions(hidden, *given, ignored)
+    states, kept = cross_entropy._trained_positions(hidden, *given, ignored)
     assert states.shape == (15 if shifted else 13, 4) and ignored not in kept
 
 
 def test_an_empty_row_keeps_its_states():
     hidden = torch.randn(2, 0, 4)
     labels = torch.empty(2, 0, dtype=torch.long)
-    states, _, kept = cross_entropy._trained_positions(hidden, labels, None, cross_entropy.LABEL_IGNORE_INDEX)
+    states, kept = cross_entropy._trained_positions(hidden, labels, None, cross_entropy.LABEL_IGNORE_INDEX)
     assert states is hidden and kept.shape == (2, 0)
 
 

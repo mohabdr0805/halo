@@ -100,7 +100,7 @@ def test_grouped_grad_norm_matches_fp64_under_triton_interpreter():
 @pytest.mark.parametrize(("dtype_str", "expected_v4"), [("*bf16", 2), ("*fp32", 4)], ids=["bf16", "fp32"])
 def test_sm90_ptx_emits_128bit_vectorized_loads(dtype_str, expected_v4):
     """Full aligned blocks must lower to 128-bit ``ld.global.v4`` loads on Hopper."""
-    target = GPUTarget("cuda", 90, 64)
+    target = GPUTarget("cuda", 90, 32)
     src = ASTSource(
         fn=grad_norm._grouped_norm_sq_kernel,
         signature={

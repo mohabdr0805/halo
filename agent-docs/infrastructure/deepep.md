@@ -328,7 +328,10 @@ all-reduce (`cap.item()`, once per forward; per layer under `HALO_EP_CAPACITY_DE
 V2's TMA-vectorized combine kernel requires `hidden % 256 == 0`. The elastic backend zero-pads the
 feature dimension to the next multiple of 256 on the wire, from 2880 to 3072 on GPT-OSS. It slices the result back as
 a row-strided view before it re-enters autograd, symmetrically in forward and backward, so gradients are exact and
-the MoE layer sees the real hidden. The view keeps its padded buffer alive, so the GC
+the MoE layer sees the real hidden. Under grouped GEMM the experts' side keeps the wire width instead: the receive
+and the combine's backward gradient reach the grouped kernels and the unpermute padded, which read and write a zero
+tail, so neither is copied to the real width. The layer's output and the dispatch's input gradient stay at the real
+hidden. The view keeps its padded buffer alive, so the GC
 replay cache pins received tensors at the padded width, `padded/hidden − 1` more: about 6.7% on GPT-OSS, about
 0.5 GiB more peak on gpt-oss-20b `ep8`, and more on Gemma 4, padded from 2816 to 3072. The transport carries the same
 extra bandwidth. Conforming models (Qwen3 MoE) and the legacy backend need no padding.

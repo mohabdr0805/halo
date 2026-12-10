@@ -144,6 +144,27 @@ def test_step_matches_per_parameter_optimizer():
     assert all(moved), f"a param never moved, so its equality proves nothing: {moved}"
 
 
+def test_deferred_divide_matches_dividing_in_place():
+    """``defer_grad_divide`` folded into the fused step against ``div_`` before it, with and without a clip scale: the
+    EP sweep's deferred expert divide on the kernel the row runs."""
+    named_d, named_i = _named_params("cuda"), _named_params("cuda")
+    deferred, in_place = AdamWBF16(_groups(named_d), lr=1e-2), AdamWBF16(_groups(named_i), lr=1e-2)
+    params_d, params_i = [p for _, p in named_d], [p for _, p in named_i]
+    divided = set(range(0, len(params_d), 2))
+    for step in range(1, _STEPS + 1):
+        for i, (pd, pi, grad) in enumerate(zip(params_d, params_i, _grads_for(params_d, step), strict=True)):
+            pd.grad = grad.clone()
+            pi.grad = grad.clone().div_(8) if i in divided else grad.clone()
+        deferred.defer_grad_divide({id(params_d[i]) for i in divided}, 8)
+        if step in _SCALED_STEPS:
+            deferred.defer_grad_scale(torch.tensor(0.3, device="cuda"))
+            in_place.defer_grad_scale(torch.tensor(0.3, device="cuda"))
+        deferred.step()
+        in_place.step()
+        found = _state_mismatches(deferred, in_place, params_d, params_i, f"step {step}")
+        assert not found, found
+
+
 class _Shards(nn.Module):
     def __init__(self):
         super().__init__()
@@ -337,6 +358,7 @@ def run(ctx) -> dict:
     record_check(checks, "fsdp2_shards_match", test_fsdp2_shards_match)
     record_check(checks, "resumed_state_matches", test_resumed_state_matches)
     record_check(checks, "device_skip_is_exact", test_device_skip_is_exact)
+    record_check(checks, "deferred_divide_matches_dividing_in_place", test_deferred_divide_matches_dividing_in_place)
     metrics = {
         f"host_ms_per_step_{_TIMING_PARAMS}_params_fused": _host_ms_per_step(AdamWBF16),
         f"host_ms_per_step_{_TIMING_PARAMS}_params_per_parameter": _host_ms_per_step(PerParameterAdamWBF16),

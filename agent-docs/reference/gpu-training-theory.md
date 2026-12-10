@@ -230,7 +230,7 @@ For the bf16 GEMM `[128, 2880] @ [2880, 2880]`, the library that PyTorch calls l
 
 The figure draws one block to an SM, and that is an assumption. An SM has warp slots for 8 blocks of 256 threads, and how many blocks of this kernel it runs at the same time depends on the shared memory each block asks for, which was not measured.
 
-> In Halo: the fused AdamW kernel is held to 32 registers per thread so that an SM keeps all 64 warps ([BF16 Optimizer](../optimization/bf16-optimizer.md)).
+> In Halo: the fused AdamW kernel is held to 32 registers per thread so that an SM keeps all 64 warps, and to 48 on Hopper, where 32 spills ([BF16 Optimizer](../optimization/bf16-optimizer.md)).
 
 ### The CPU launches and the GPU runs later
 

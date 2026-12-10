@@ -179,11 +179,14 @@ def _trained_positions(hidden_states: torch.Tensor, labels, shift_labels, ignore
         shift_labels = F.pad(labels, (0, 1), value=ignore_index)[..., 1:]
         pads = shift_labels[..., :1].numel()  # one per row, none on an empty one
     flat_labels = shift_labels.reshape(-1).to(hidden_states.device)
+    if flat_labels.numel() != hidden_states.shape[:-1].numel():
+        # Labels not cut like the kept states (``logits_to_keep``): the fused loss refuses them, as it did before.
+        return hidden_states, shift_labels.contiguous()
     trained = (flat_labels != ignore_index).nonzero(as_tuple=True)[0]
     if trained.numel() in (0, flat_labels.numel() - pads):  # nothing ignored but the shift's own pads
-        return hidden_states, None, shift_labels.contiguous()
+        return hidden_states, shift_labels.contiguous()
     rows = _SelectRows.apply(hidden_states.reshape(-1, hidden_states.shape[-1]), trained)
-    return rows, None, flat_labels.index_select(0, trained)
+    return rows, flat_labels.index_select(0, trained)
 
 
 def _fused_causal_lm_loss(
@@ -204,9 +207,12 @@ def _fused_causal_lm_loss(
     if transform.logit_scale is not None:
         fused_hidden_states = fused_hidden_states * transform.logit_scale
     tokens = fused_hidden_states.shape[:-1].numel()
-    fused_hidden_states, labels, shift_labels = _trained_positions(
-        fused_hidden_states, labels, shift_labels, kwargs.get("ignore_index", LABEL_IGNORE_INDEX)
-    )
+    # A per-position loss keeps every position, the ignored ones included.
+    if kwargs.get("reduction", "mean") != "none":
+        fused_hidden_states, shift_labels = _trained_positions(
+            fused_hidden_states, labels, shift_labels, kwargs.get("ignore_index", LABEL_IGNORE_INDEX)
+        )
+        labels = None
     trained = fused_hidden_states.shape[:-1].numel()
     result = LigerForCausalLMLoss(
         hidden_states=fused_hidden_states,
