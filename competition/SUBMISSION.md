@@ -24,7 +24,17 @@ The benches of the two layers and of the optimizer step are in `competition/benc
 
 ## Result
 
-[filled from `compare.py report` after the full run of the row]
+The full row on 8 H200 was preempted on Modal after 5 of its 12 points. Modal restarted it on another node, where the kit didn't read the finished launches back, so a run from the start would have ended after the deadline. That's why there is no result block. The 5 points that finished, all in one container, from the kit's recordings (`competition/bench/row_partial.txt`):
+
+| point | base tokens/s/GPU | head tokens/s/GPU | head / base |
+|---|---|---|---|
+| seq 1k, batch 1 | 2,372 | 3,046 | 1.28 |
+| seq 1k, batch 32 | 8,145 | 14,533 | 1.78 |
+| seq 2k, batch 1 | 4,642 | 6,004 | 1.29 |
+| seq 2k, batch 20 | 8,211 | 14,581 | 1.78 |
+| seq 4k, batch 1 | 6,370 | 10,254 | 1.61 |
+
+The losses match the base's on every point, and at the largest batches the head reserves less memory (73.9 against 84.8 GiB at batch 32, 93.0 against 104.5 at batch 20). Two more points of the row were measured against the base in the 8-GPU A/B of the trees, on another node the same morning (`competition/bench/ab8_summary.txt`): 7,203 to 12,133 tokens/s/GPU at seq 8k, batch 1 (1.68), and 7,612 to 13,219 at seq 16k, batch 3 (1.74, without the optimizer changes). The 4 points left (4k batch 11, 8k batch 6, 16k batch 1, 32k batch 1) aren't measured against the base.
 
 ## How to reproduce
 
@@ -32,7 +42,7 @@ The benches of the two layers and of the optimizer step are in `competition/benc
 python scripts/benchmarks/reference/compare.py measure nemotron-3.5-lightning-sft-ep8 --point 8192x1
 ```
 
-8 H200 on one node, measured on H200. [minutes, measured from an empty scratch root]
+8 H200 on one node, measured on H200. About 2 minutes with warm kernel caches, more for a first launch in a fresh container, which compiles its kernels.
 
 ## What it builds on
 
